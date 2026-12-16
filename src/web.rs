@@ -1361,6 +1361,9 @@ fn apply_controls(
 ) -> Result<crate::selection::Criteria> {
     use crate::selection::{Feature, Range};
     // Form fields are explicit user overrides of the interpreted request.
+    // Names are advanced-only: never compare prompt words with catalogue names.
+    criteria.artist_contains = None;
+    criteria.title_contains = None;
     if !form.source.is_empty() {
         criteria.source_ids = vec![form.source.clone()];
     }
@@ -1455,7 +1458,7 @@ async fn start_build(
                 .flatten()
                 .ok_or_else(|| message("Build a new preview to begin a conversation."))?;
             let mut saved: BuildForm = serde_json::from_value(run.controls)?;
-            let prior = run
+            let mut prior: crate::preferences::Preferences = run
                 .interpretation
                 .as_ref()
                 .and_then(|v| v.get("preferences"))
@@ -1467,6 +1470,14 @@ async fn start_build(
                         crate::intent::parse_local(&saved.prompt).ok().as_ref(),
                     )
                 });
+            if prior.genres.is_empty()
+                && run
+                    .interpretation
+                    .as_ref()
+                    .is_some_and(|v| v["preferences"].get("title_terms").is_some())
+            {
+                prior.genres = crate::preferences::fallback(&run.prompt, None).genres;
+            }
             let mut recent = saved
                 .refinement
                 .take()
@@ -1544,11 +1555,11 @@ async fn start_build(
                 preview.run_id=Some(job.clone());
                 return save_preview(&app,&id,&job,&account,&preview);
             }
-            if form.refinement.is_some() {return build_soft_preview(&app,&id,&job,&account,&snapshot,&form,None).await;}
+            if form.refinement.is_some() {return build_soft_preview(&app,&id,&job,&account,&snapshot,&form).await;}
             let criteria=if form.prompt.trim().is_empty() {crate::selection::Criteria::default()}
             else {match crate::intent::parse_local(&form.prompt) {
                 Ok(criteria) => criteria,
-                Err(_) => return build_soft_preview(&app,&id,&job,&account,&snapshot,&form,None).await,
+                Err(_) => return build_soft_preview(&app,&id,&job,&account,&snapshot,&form).await,
             }};
             let criteria=apply_controls(criteria,&form)?;
             record_interpretation(&app,&account,&job,serde_json::json!({"mode":"exact","criteria":criteria,"engine":"local-v1"}))?;
@@ -1563,9 +1574,9 @@ async fn start_build(
             let ids=crate::selection::all_candidate_ids(&snapshot,&Coverage::default(),&metadata)?;
             let started=Instant::now();
             if criteria.genre_needed() {
-                let lookup=genre_evidence(&app,&id,&job,&account,&snapshot,&ids,&criteria,&mut evidence).await;
-                let (cached,fetched)=match lookup {Ok(counts)=>counts,Err(_)=>return build_soft_preview(&app,&id,&job,&account,&snapshot,&form,Some(&criteria)).await};
-                warnings.push(format!("Genre considered across all {} eligible library tracks before energy; {cached} cached lookups, {fetched} fresh lookups. No candidate cap.",ids.len()));
+                let complete=load_genres(&app,&id,&job,&account,&snapshot,&ids,&criteria,&mut evidence).await?;
+                warnings.push(format!("Genre considered across all {} eligible library tracks before energy. No candidate cap.",ids.len()));
+                if !complete {warnings.push("Supplementary tag lookup incomplete. Only supported genre matches included.".into());}
                 if criteria.genre_match_scope==crate::selection::GenreMatchScope::TrackOrArtist {
                     warnings.push("Fast genre matching uses primary-artist tags and any fresh cached track tags. Artist tags are broad priors, not verified track genre; tracks without a matching prior can be missed.".into());
                 }
@@ -1574,12 +1585,24 @@ async fn start_build(
             before_numeric.features.clear();
             before_numeric.energy_preset=None;
             let numeric_ids=crate::selection::all_candidate_ids(&snapshot,&evidence,&before_numeric)?;
-            if criteria.is_numeric() {
+            let workout=criteria.genre_needed() && !criteria.context.is_empty() && !criteria.is_numeric();
+            let energy_deadline=tokio::time::Instant::now()+Duration::from_secs(8);
+            if criteria.is_numeric() || workout {
                 let pending:Vec<_>=numeric_ids.iter().filter(|id|!evidence.tracks.get(*id).is_some_and(|e|e.recco_checked && e.features_expires_at>now())).cloned().collect();
                 warnings.push(format!("Numeric check narrowed to {} genre/metadata matches from {} tracks; {} reusable numeric records.",numeric_ids.len(),ids.len(),numeric_ids.len()-pending.len()));
                 for (index,batch) in pending.chunks(40).enumerate() {
                     counted_progress(&app,&id,&job,"Finding the right energy",index*40,pending.len())?;
-                    let response=match app.enrichment.features_with_policy(batch).await {Ok(response)=>response,Err(_)=>return build_soft_preview(&app,&id,&job,&account,&snapshot,&form,Some(&criteria)).await};
+                    let request=app.enrichment.features_with_policy(batch);
+                    let result=if workout {
+                        tokio::time::timeout_at(energy_deadline,request).await.unwrap_or(Err(crate::Error::Network))
+                    }else{request.await};
+                    let response=match result {
+                        Ok(response)=>response,
+                        Err(_)=>{
+                            warnings.push("Numeric lookup unavailable. Missing energy is not a verified match.".into());
+                            break;
+                        }
+                    };
                     let mut values=response.features;
                     for track in batch {
                         let e=evidence.tracks.entry(track.clone()).or_default();
@@ -1590,17 +1613,21 @@ async fn start_build(
                     save_build_evidence(&app,&id,&job,&account,&evidence)?;
                 }
             }
-            let selection=crate::selection::select(&snapshot,&evidence,&criteria)?;
-            if selection.tracks.is_empty() && !form.prompt.trim().is_empty() {
-                return build_soft_preview(&app,&id,&job,&account,&snapshot,&form,Some(&criteria)).await;
-            }
-            let artist_matches=selection.tracks.iter().filter(|t|t.reasons.iter().any(|r|r.starts_with("Last.fm artist-level"))).count();
+            let selection=crate::selection::select_all(&snapshot,&evidence,&criteria)?;
+            let matches:Vec<_>=selection.tracks.iter().map(|t|t.id.clone()).collect();
+            let selected=if criteria.genre_needed(){
+                let mut plan=crate::preferences::fallback("",Some(&criteria));
+                if !criteria.context.is_empty() && plan.energy_target.is_none(){plan.energy_target=Some(0.85);}
+                crate::preferences::rank(&snapshot,&evidence,&matches,&plan,criteria.limit)
+            }else{matches.into_iter().take(criteria.limit).collect()};
+            let artist_matches=selection.tracks.iter().filter(|t|selected.contains(&t.id)&&t.reasons.iter().any(|r|r.contains("artist-level genre prior"))).count();
             if artist_matches>0 {warnings.push(format!("{artist_matches} selected tracks use artist-level genre priors, not verified track-level genre tags."));}
+            if workout {warnings.push(energy_summary(&selected,&evidence));}
             if selection.excluded_unknown>0 {warnings.push(format!("{} tracks lack required evidence.",selection.excluded_unknown));}
             warnings.push(format!("{} matches before the {}-track limit.",selection.total_matches,criteria.limit));
             warnings.push(format!("Evidence lookup completed in {:.1}s.",started.elapsed().as_secs_f64()));
             let name=if form.name.trim().is_empty() {crate::preferences::short_name(&form.prompt)}else{form.name.trim().into()};
-            let mut preview=Preview::new(name,selection.tracks.into_iter().map(|t|t.id).collect(),criteria.summary(),warnings,&snapshot)?;
+            let mut preview=Preview::new(name,selected,criteria.summary(),warnings,&snapshot)?;
             preview.run_id=Some(job.clone());
             save_preview(&app,&id,&job,&account,&preview)
         }.await;
@@ -1632,7 +1659,6 @@ async fn build_soft_preview(
     account: &Account,
     snapshot: &Snapshot,
     form: &BuildForm,
-    exact: Option<&crate::selection::Criteria>,
 ) -> Result<()> {
     let mut warnings=vec!["Best-effort selection: subjective preferences are ranked, not strict requirements. Mood, lyrics and dedication suitability are not verified.".into()];
     let mut engine = "local-preferences-v1";
@@ -1647,36 +1673,51 @@ async fn build_soft_preview(
         .as_ref()
         .map(|r| r.model_input(&form.prompt))
         .unwrap_or_else(|| form.prompt.clone());
-    let plan = if exact.is_none() {
-        if let Some(key) = app.config.openai_key.as_deref() {
-            build_progress(app, id, job, "Interpreting musical preferences".into())?;
-            match crate::preferences::interpret_with_model(
-                &app.http,
-                key,
-                &prompt,
-                &app.config.openai_model,
-            )
-            .await
-            {
-                Ok(plan) => {
-                    engine = &app.config.openai_model;
-                    plan
-                }
-                Err(_) => {
-                    warnings.push(
-                        "AI interpretation was unavailable; used local preference matching.".into(),
-                    );
-                    local_plan()
-                }
+    let mut plan = if let Some(key) = app.config.openai_key.as_deref() {
+        build_progress(app, id, job, "Interpreting musical preferences".into())?;
+        match crate::preferences::interpret_with_model(
+            &app.http,
+            key,
+            &prompt,
+            &app.config.openai_model,
+        )
+        .await
+        {
+            Ok(plan) => {
+                engine = &app.config.openai_model;
+                plan
             }
-        } else {
-            warnings.push("Used local preference matching; AI is not configured.".into());
-            local_plan()
+            Err(_) => {
+                warnings.push(
+                    "AI interpretation was unavailable; used local preference matching.".into(),
+                );
+                local_plan()
+            }
         }
     } else {
-        warnings.push("Exact prompt matching returned no result or evidence was unavailable. Prompt constraints were relaxed to preferences; advanced filters are unchanged.".into());
-        crate::preferences::fallback(&form.prompt, exact)
+        warnings.push("Used local preference matching; AI is not configured.".into());
+        local_plan()
     };
+    if plan.genres.is_empty() && form.refinement.is_none() {
+        // Preserve explicit vocabulary when an interpreter puts a requested
+        // genre among soft tags instead of in the dedicated field.
+        for genre in crate::preferences::fallback(&form.prompt, None).genres {
+            if plan
+                .tag_groups
+                .iter()
+                .flatten()
+                .any(|tag| crate::genres::normalize(tag) == genre)
+            {
+                plan.genres.push(genre);
+            }
+        }
+    }
+    if plan.genres.is_empty() && engine == "local-preferences-v1" && form.refinement.is_none() {
+        warnings.push(
+            "No explicit genre recognized. Unmatched preferences may yield a general selection."
+                .into(),
+        );
+    }
     let mut base = if form.refinement.is_some() {
         crate::intent::parse_local(&form.prompt).unwrap_or_default()
     } else {
@@ -1714,39 +1755,22 @@ async fn build_soft_preview(
             e.features.clear();
         }
     }
-    if !plan.tag_groups.is_empty() && app.enrichment.has_lastfm() {
-        let lookup = tokio::time::timeout(
-            Duration::from_secs(12),
-            genre_evidence(
-                app,
-                id,
-                job,
-                account,
-                snapshot,
-                &ids,
-                &metadata,
-                &mut evidence,
-            ),
+    if (!plan.tag_groups.is_empty() || !plan.genres.is_empty())
+        && !load_genres(
+            app,
+            id,
+            job,
+            account,
+            snapshot,
+            &ids,
+            &metadata,
+            &mut evidence,
         )
-        .await;
-        if !matches!(lookup, Ok(Ok(_))) {
-            warnings.push("Genre lookup was partial or unavailable. Used completed cached evidence; uncached tracks remain eligible.".into());
-            let rt = app.runtime.lock().unwrap();
-            let cache = rt.store.tags(account.profile.account())?;
-            for track_id in &ids {
-                let track = &snapshot.tracks[track_id];
-                if let Some(artist) = track.artists.first() {
-                    let e = evidence.tracks.entry(track_id.clone()).or_default();
-                    if let Some(tags) = cache.get(&crate::model::tag_key(artist, None)) {
-                        e.artist_tags = tags.tags.clone();
-                    }
-                    if let Some(tags) = cache.get(&crate::model::tag_key(artist, Some(&track.name)))
-                    {
-                        e.tags = tags.tags.clone();
-                    }
-                }
-            }
-        }
+        .await?
+    {
+        warnings.push(
+            "Supplementary tags unavailable for some tracks. Used available genre evidence.".into(),
+        );
     }
     if plan.energy_target.is_some() || controls.is_numeric() {
         build_progress(
@@ -1755,8 +1779,7 @@ async fn build_soft_preview(
             job,
             "Ranking candidates with available energy evidence".into(),
         )?;
-        let ordered =
-            crate::preferences::rank(snapshot, &evidence, &ids, &plan, ids.len(), &form.prompt);
+        let ordered = crate::preferences::lookup_order(snapshot, &evidence, &ids, &plan);
         let pending: Vec<_> = ordered
             .into_iter()
             .filter(|id| {
@@ -1794,17 +1817,22 @@ async fn build_soft_preview(
         }
     }
     let eligible = crate::selection::all_candidate_ids(snapshot, &evidence, &controls)?;
-    let selected = crate::preferences::rank(
-        snapshot,
-        &evidence,
-        &eligible,
-        &plan,
-        controls.limit,
-        &form.prompt,
-    );
+    let selected = crate::preferences::rank(snapshot, &evidence, &eligible, &plan, controls.limit);
     warnings.extend(plan.caveats.clone());
-    warnings.push(format!("Ranked {} eligible tracks across the library. Artist tags are weaker than recording tags; title words are weak thematic clues. Unscored tracks may fill remaining places.",eligible.len()));
-    if selected.is_empty() {
+    warnings.push(format!(
+        "Considered {} eligible tracks. Artist genres are weaker evidence than recording tags.",
+        eligible.len()
+    ));
+    if !plan.genres.is_empty() {
+        warnings.push(format!(
+            "Required genre evidence: {}. No unrelated tracks added to fill the limit.",
+            plan.genres.join(" / ")
+        ));
+    }
+    if plan.energy_target.is_some() {
+        warnings.push(energy_summary(&selected, &evidence));
+    }
+    if selected.is_empty() && eligible.is_empty() {
         warnings.push("No library tracks satisfy the advanced filters. Clear those filters to broaden the result.".into());
     }
     let mut summary = vec![plan.description.clone()];
@@ -1836,6 +1864,22 @@ async fn build_soft_preview(
     let mut preview = Preview::new(name, selected, summary, warnings, snapshot)?;
     preview.run_id = Some(job.into());
     save_preview(app, id, job, account, &preview)
+}
+
+fn energy_summary(selected: &[String], evidence: &Coverage) -> String {
+    let measured = selected
+        .iter()
+        .filter(|id| {
+            evidence
+                .tracks
+                .get(*id)
+                .is_some_and(|e| e.features.contains_key("energy"))
+        })
+        .count();
+    format!(
+        "Energy measured for {measured} of {} selected tracks.",
+        selected.len()
+    )
 }
 
 fn build_progress(app: &App, id: &str, job: &str, text: String) -> Result<()> {
@@ -1870,6 +1914,62 @@ fn counted_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn load_genres(
+    app: &App,
+    id: &str,
+    job: &str,
+    account: &Account,
+    snapshot: &Snapshot,
+    ids: &[String],
+    criteria: &crate::selection::Criteria,
+    evidence: &mut Coverage,
+) -> Result<bool> {
+    use crate::model::tag_key;
+    let cache = app
+        .runtime
+        .lock()
+        .unwrap()
+        .store
+        .tags(account.profile.account())?;
+    let track_only = criteria.genre_match_scope == crate::selection::GenreMatchScope::TrackOnly;
+    let mut missing = Vec::new();
+    for track_id in ids {
+        let track = &snapshot.tracks[track_id];
+        let Some(artist) = track.artists.first() else {
+            continue;
+        };
+        let e = evidence.tracks.entry(track_id.clone()).or_default();
+        if let Some(tags) = cache.get(&tag_key(artist, Some(&track.name))) {
+            e.tags.clone_from(&tags.tags);
+        }
+        if !track_only {
+            e.artist_tags = crate::genres::lookup(artist);
+            if let Some(tags) = cache.get(&tag_key(artist, None)) {
+                e.artist_tags.extend_from_slice(&tags.tags);
+            }
+        }
+        if e.artist_tags.is_empty() && e.tags.is_empty() {
+            missing.push(track_id.clone());
+        }
+    }
+    if missing.is_empty() || !app.enrichment.has_lastfm() {
+        return Ok(missing.is_empty());
+    }
+    // Hydrate the full library first; a failed/slow supplement cannot erase
+    // the local catalogue or already completed (including no-store) lookups.
+    Ok(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            genre_evidence(
+                app, id, job, account, snapshot, &missing, criteria, evidence
+            )
+        )
+        .await,
+        Ok(Ok(_))
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn genre_evidence(
     app: &App,
     id: &str,
@@ -1882,7 +1982,7 @@ async fn genre_evidence(
 ) -> Result<(usize, usize)> {
     use crate::model::{CachedTags, tag_key};
     use std::collections::BTreeMap;
-    let mut cache = app
+    let cache = app
         .runtime
         .lock()
         .unwrap()
@@ -1890,12 +1990,14 @@ async fn genre_evidence(
         .tags(account.profile.account())?;
     let track_only = criteria.genre_match_scope == crate::selection::GenreMatchScope::TrackOnly;
     let mut keys = BTreeMap::new();
+    let mut tracks_by_key = BTreeMap::<String, Vec<&String>>::new();
     for track_id in ids {
         let track = &snapshot.tracks[track_id];
         if let Some(artist) = track.artists.first() {
             let title = track_only.then(|| track.name.clone());
-            keys.entry(tag_key(artist, title.as_deref()))
-                .or_insert((artist.clone(), title));
+            let key = tag_key(artist, title.as_deref());
+            tracks_by_key.entry(key.clone()).or_default().push(track_id);
+            keys.entry(key).or_insert((artist.clone(), title));
         }
     }
     let total = keys.len();
@@ -1954,21 +2056,15 @@ async fn genre_evidence(
         }
         rt.store.put_tags(account.profile.account(), &key, &value)?;
         // Even no-store responses remain usable within this build, never another.
-        cache.insert(key, value);
+        for &track_id in &tracks_by_key[&key] {
+            let e = evidence.tracks.entry(track_id.clone()).or_default();
+            if track_only {
+                e.tags.clone_from(&value.tags)
+            } else {
+                e.artist_tags.clone_from(&value.tags)
+            }
+        }
         fetched += 1;
-    }
-    for track_id in ids {
-        let track = &snapshot.tracks[track_id];
-        let Some(artist) = track.artists.first() else {
-            continue;
-        };
-        let e = evidence.tracks.entry(track_id.clone()).or_default();
-        if let Some(value) = cache.get(&tag_key(artist, Some(&track.name))) {
-            e.tags = value.tags.clone();
-        }
-        if !track_only && let Some(value) = cache.get(&tag_key(artist, None)) {
-            e.artist_tags = value.tags.clone();
-        }
     }
     Ok((total - fetched, fetched))
 }
@@ -3352,6 +3448,56 @@ mod tests {
         provider.abort();
     }
 
+    #[tokio::test]
+    async fn offline_genre_excludes_title_and_artist_word_hits() {
+        let (app, _dir, spotify, _) = seeded_app().await;
+        {
+            let mut rt = app.runtime.lock().unwrap();
+            let mut s: Snapshot = rt.store.get("fixture", "snapshot").unwrap().unwrap();
+            for (i, t) in s.tracks.values_mut().enumerate() {
+                t.name = "Heavy Metal".into();
+                t.artists = vec![
+                    if i == 0 {
+                        "Megadeth"
+                    } else {
+                        "Metal Workout Fixture"
+                    }
+                    .into(),
+                ];
+            }
+            rt.store.promote("fixture", &s).unwrap();
+        }
+        for prompt in ["metal", "just+metal", "heavy+metal"] {
+            fixture_post(
+                &app,
+                "/build",
+                format!("csrf=fixture-token&prompt={prompt}"),
+            )
+            .await;
+            idle(&app).await;
+            let rt = app.runtime.lock().unwrap();
+            let p: Preview = rt.store.get("fixture", "preview").unwrap().unwrap();
+            assert_eq!(p.track_ids, [format!("{:022}", 0)]);
+        }
+        spotify.abort();
+    }
+    #[test]
+    fn prompt_name_constraints_are_advanced_only() {
+        let c = crate::intent::parse_local("by \"Fixture\"; title contains \"Metal\"").unwrap();
+        let cleaned = apply_controls(c.clone(), &BuildForm::default()).unwrap();
+        assert!(cleaned.title_contains.is_none() && cleaned.artist_contains.is_none());
+        let advanced = apply_controls(
+            c,
+            &BuildForm {
+                artist: "Chosen".into(),
+                title_match: "Explicit".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(advanced.artist_contains.as_deref(), Some("Chosen"));
+        assert_eq!(advanced.title_contains.as_deref(), Some("Explicit"));
+    }
     #[tokio::test]
     async fn whole_library_genre_precedes_energy_and_warm_build_skips_tag_calls() {
         let (mut app, _dir, spotify, created) = seeded_app().await;

@@ -66,6 +66,11 @@ a successful replacement sync completes.
   collaborative and followed sources when Spotify grants access.
 - Genre filtering considers the entire eligible library before numeric filters.
   There is no 100-candidate cutoff; the output playlist limit is 100 tracks.
+- Prompt words never score song titles or artist names. Use the Advanced fields
+  for literal searches. Explicit genre requests require genre evidence and may
+  return a shorter list. Artist names serve as catalogue keys and diversity groups.
+- The [local MusicBrainz index](assets/GENRES.md) is separately licensed for
+  noncommercial use. Last.fm supplements gaps when access is available.
 - Exact metadata/numeric filters coexist with best-effort subjective requests.
   Community tags and artist priors are imperfect evidence, not measured moods.
 - ReccoBeats supplies available numeric features. Missing information is not

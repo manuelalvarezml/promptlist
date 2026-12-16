@@ -1,5 +1,6 @@
 pub mod cloud;
 pub mod config;
+pub mod genres;
 pub mod history;
 pub mod intent;
 pub mod lab;
