@@ -218,16 +218,20 @@ fn overlay_job(app: &App, sid: &str, job: &Value) {
     };
 }
 
-fn write_job(aws: &Aws, pk: &str, job: &Value, lease: Option<&Lease>) -> Result<()> {
-    let mut data = item(pk, "job", job, Some(now() + 86400))?;
+fn write_job(lease: &Lease, job: &Value) -> Result<()> {
+    let terminal = matches!(job["status"].as_str(), Some("completed" | "failed"));
+    let mut payload = job.clone();
+    if terminal {
+        payload.as_object_mut().unwrap().remove("body");
+    }
+    let mut data = item(&lease.pk, "job", &payload, Some(now() + 86400))?;
     data["status"] = json!({"S":job["status"].as_str().unwrap_or("failed")});
-    let write = json!({"Put":{"TableName":aws.table,"Item":data}});
-    let writes = match lease {
-        Some(lease) => vec![lease.check(), write],
-        None => vec![write],
-    };
-    aws.ddb("TransactWriteItems", json!({"TransactItems":writes}))?;
-    Ok(())
+    let write = json!({"Put":{"TableName":lease.aws.table,"Item":data}});
+    if terminal || job["status"] == "queued" {
+        lease.finish(write)
+    } else {
+        lease.commit(vec![write])
+    }
 }
 
 fn config() -> Result<Config> {
@@ -470,7 +474,14 @@ pub async fn handle(event: Value) -> Result<Value> {
             "Playback authorization is refreshing. Try again after the current operation.",
         ));
     }
-    let needs_lease = path != "/api/job" && !busy;
+    // A fresh SDK token is a read, not a library update. Refreshes still require the lease.
+    let fresh_token = method == "POST"
+        && path == "/api/playback/token"
+        && saved
+            .as_ref()
+            .and_then(|s| s.tokens.as_ref())
+            .is_some_and(|t| t.is_fresh());
+    let needs_lease = path != "/api/job" && !busy && !fresh_token;
     let lease = if needs_lease {
         match aws.lock(&pk, 45) {
             Ok(lease) => Some(Arc::new(lease)),
@@ -485,7 +496,9 @@ pub async fn handle(event: Value) -> Result<Value> {
         None
     };
     let mut store = Store::memory()?;
-    if let Some(account) = &account {
+    if let Some(account) = &account
+        && !fresh_token
+    {
         store.attach_cloud(aws.clone(), account, lease.clone())?;
     }
     let app = App::new(config, store)?;
@@ -520,10 +533,12 @@ pub async fn handle(event: Value) -> Result<Value> {
         let month = chrono::Utc::now().format("%Y-%m").to_string();
         aws.admit(&format!("jobs#{month}"), 200, now() + 62 * 86400)?;
         let job = json!({"id":provider::random_secret(),"sid":sid,"generation":generation,"path":path,"body":body,"status":"queued","text":"Queued","created":now(),"deadline":now()+700});
-        write_job(&aws, &pk, &job, lease.as_deref())?;
-        if let Some(lease) = lease {
-            lease.release()?;
-        }
+        write_job(
+            lease
+                .as_deref()
+                .ok_or_else(|| message("Missing submission lease."))?,
+            &job,
+        )?;
         return Ok(
             json!({"statusCode":303,"headers":{"location":"/","cache-control":"no-store"},"body":""}),
         );
@@ -609,6 +624,21 @@ pub async fn handle(event: Value) -> Result<Value> {
     response(reply).await
 }
 
+fn interrupted_build(expected: &Value, mut current: Value) -> Option<Value> {
+    if expected["id"].as_str().is_none()
+        || current["id"] != expected["id"]
+        || !matches!(current["path"].as_str(), Some("/build" | "/refine"))
+        || !matches!(current["status"].as_str(), Some("queued" | "running"))
+    {
+        return None;
+    }
+    current["status"] = json!("failed");
+    current["text"] = json!("Build interrupted. Check your saved selection before retrying.");
+    current["completed"] = Value::Null;
+    current["total"] = Value::Null;
+    Some(current)
+}
+
 async fn worker(event: Value) -> Result<()> {
     let aws = Aws::env()?;
     let records = event["Records"]
@@ -633,136 +663,159 @@ async fn worker(event: Value) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let lease = acquired.ok_or_else(|| message("Worker account is busy."))?;
-        let Some(mut job) = load_job(&aws, pk)? else {
-            lease.release()?;
-            continue;
-        };
-        if job["status"] != "queued" || job["id"] != expected["id"] || !running(&job) {
-            lease.release()?;
-            continue;
-        }
-        let sid = job["sid"]
-            .as_str()
-            .ok_or_else(|| message("Invalid worker session."))?
-            .to_owned();
-        let Some(saved) = load_session(&aws, &sid)? else {
-            job["status"] = json!("failed");
-            job["text"] = json!("Session expired. Reconnect before trying again.");
-            write_job(&aws, pk, &job, Some(&lease))?;
-            lease.release()?;
-            continue;
-        };
-        if saved.generation.as_ref().map(|v| json!(v)) != job.get("generation").cloned()
-            || saved
-                .profile
-                .as_ref()
-                .map(|p| account_pk(p.account()))
-                .as_deref()
-                != Some(pk)
-        {
-            lease.release()?;
-            continue;
-        }
-        let account = saved.profile.as_ref().unwrap().account().to_owned();
-        if !config()?.allows_user(&account) {
-            lease.release()?;
-            continue;
-        }
-        let generation = saved.generation.clone();
-        let csrf = saved.csrf.clone();
-        let mut store = Store::memory()?;
-        store.attach_cloud(aws.clone(), &account, Some(lease.clone()))?;
-        let app = App::new(config()?, store)?;
-        restore_session(&app, &sid, saved).await;
-        job["status"] = json!("running");
-        job["text"] = json!("Starting");
-        job["deadline"] = json!(now() + 620);
-        write_job(&aws, pk, &job, Some(&lease))?;
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, app.config.host_header().parse().unwrap());
-        headers.insert(header::ORIGIN, app.config.origin().parse().unwrap());
-        headers.insert(
-            header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded".parse().unwrap(),
-        );
-        headers.insert(
-            header::COOKIE,
-            format!("promptlist_session={sid}").parse().unwrap(),
-        );
-        let request = request(
-            "POST",
-            job["path"].as_str().unwrap(),
-            &headers,
-            job["body"].as_str().unwrap_or_default().as_bytes().to_vec(),
-        )?;
-        let reply = router(app.clone()).oneshot(request).await.unwrap();
-        let success = reply.status().is_redirection() || reply.status().is_success();
-        if !success {
-            let text = to_bytes(reply.into_body(), 8192).await.unwrap_or_default();
-            job["text"] = json!(String::from_utf8_lossy(&text).to_string());
-        }
-        let started = Instant::now();
-        loop {
-            let live = {
-                app.runtime
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .get(&sid)
-                    .map(|s| s.job.clone())
-                    .unwrap_or_default()
-            };
-            if success {
-                job["text"] = json!(live.text);
-                job["completed"] = json!(live.completed);
-                job["total"] = json!(live.total);
-            }
-            app.runtime.lock().unwrap().store.flush()?;
-            save_session(&app, &aws, &sid, generation.clone()).await?;
-            if !live.running {
-                job["status"] = json!(if success { "completed" } else { "failed" });
-                write_job(&aws, pk, &job, Some(&lease))?;
-                break;
-            }
-            if started.elapsed() > Duration::from_secs(480) {
-                if let Some(abort) = live.abort {
-                    abort.abort();
-                }
-                job["status"] = json!("failed");
-                job["text"] =
-                    json!("Time limit reached. Checkpoints are saved. Review before resuming.");
-                write_job(&aws, pk, &job, Some(&lease))?;
-                // The process must not retain an untracked Spotify writer.
-                if live.publishing {
-                    std::process::exit(1);
-                }
-                break;
-            }
-            if let Some(cancel) = aws.get(pk, "cancel")?
-                && decode(&cancel)?["id"] == job["id"]
-                && !live.publishing
+        if let Err(error) = execute_job(&aws, pk, &expected, &lease).await {
+            // Never replay a claimed job or unlock a possible Spotify writer.
+            // Re-read after an ambiguous response; a committed result must win.
+            if let Ok(Some(current)) = load_job(&aws, pk)
+                && let Some(failed) = interrupted_build(&expected, current)
             {
-                let _ = pause(
-                    State(app.clone()),
-                    headers.clone(),
-                    Form(basic_action(csrf.clone())),
-                )
-                .await;
-                aws.delete(pk, "cancel")?;
+                let _ = write_job(&lease, &failed);
             }
-            write_job(&aws, pk, &job, Some(&lease))?;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            return Err(error);
         }
-        job.as_object_mut().unwrap().remove("body");
-        write_job(&aws, pk, &job, Some(&lease))?;
-        lease.release()?;
     }
     Ok(())
+}
+
+async fn execute_job(aws: &Arc<Aws>, pk: &str, expected: &Value, lease: &Arc<Lease>) -> Result<()> {
+    let Some(mut job) = load_job(aws, pk)? else {
+        return lease.release();
+    };
+    if job["status"] != "queued" || job["id"] != expected["id"] || !running(&job) {
+        return lease.release();
+    }
+    let sid = job["sid"]
+        .as_str()
+        .ok_or_else(|| message("Invalid worker session."))?
+        .to_owned();
+    let Some(saved) = load_session(aws, &sid)? else {
+        job["status"] = json!("failed");
+        job["text"] = json!("Session expired. Reconnect before trying again.");
+        return write_job(lease, &job);
+    };
+    if saved.generation.as_ref().map(|v| json!(v)) != job.get("generation").cloned()
+        || saved
+            .profile
+            .as_ref()
+            .map(|p| account_pk(p.account()))
+            .as_deref()
+            != Some(pk)
+    {
+        return lease.release();
+    }
+    let account = saved.profile.as_ref().unwrap().account().to_owned();
+    if !config()?.allows_user(&account) {
+        return lease.release();
+    }
+    let generation = saved.generation.clone();
+    let csrf = saved.csrf.clone();
+    let mut store = Store::memory()?;
+    store.attach_cloud(aws.clone(), &account, Some(lease.clone()))?;
+    let app = App::new(config()?, store)?;
+    restore_session(&app, &sid, saved).await;
+    job["status"] = json!("running");
+    job["text"] = json!("Starting");
+    job["deadline"] = json!(now() + 620);
+    write_job(lease, &job)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, app.config.host_header().parse().unwrap());
+    headers.insert(header::ORIGIN, app.config.origin().parse().unwrap());
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    headers.insert(
+        header::COOKIE,
+        format!("promptlist_session={sid}").parse().unwrap(),
+    );
+    let request = request(
+        "POST",
+        job["path"].as_str().unwrap(),
+        &headers,
+        job["body"].as_str().unwrap_or_default().as_bytes().to_vec(),
+    )?;
+    let reply = router(app.clone()).oneshot(request).await.unwrap();
+    let success = reply.status().is_redirection() || reply.status().is_success();
+    if !success {
+        let text = to_bytes(reply.into_body(), 8192).await.unwrap_or_default();
+        job["text"] = json!(String::from_utf8_lossy(&text).to_string());
+    }
+    let started = Instant::now();
+    loop {
+        let live = {
+            app.runtime
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&sid)
+                .map(|s| s.job.clone())
+                .unwrap_or_default()
+        };
+        if success {
+            job["text"] = json!(live.text);
+            job["completed"] = json!(live.completed);
+            job["total"] = json!(live.total);
+        }
+        app.runtime.lock().unwrap().store.flush()?;
+        save_session(&app, aws, &sid, generation.clone()).await?;
+        if !live.running {
+            job["status"] = json!(if success { "completed" } else { "failed" });
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(480) {
+            if let Some(abort) = live.abort {
+                abort.abort();
+            }
+            job["status"] = json!("failed");
+            job["text"] =
+                json!("Time limit reached. Checkpoints are saved. Review before resuming.");
+            // The process must not retain an untracked Spotify writer.
+            if live.publishing {
+                write_job(lease, &job)?;
+                std::process::exit(1);
+            }
+            break;
+        }
+        if let Some(cancel) = aws.get(pk, "cancel")?
+            && decode(&cancel)?["id"] == job["id"]
+            && !live.publishing
+        {
+            let _ = pause(
+                State(app.clone()),
+                headers.clone(),
+                Form(basic_action(csrf.clone())),
+            )
+            .await;
+            aws.delete(pk, "cancel")?;
+        }
+        write_job(lease, &job)?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    write_job(lease, &job)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interruption_only_finishes_the_matching_unfinished_build() {
+        let expected = json!({"id":"a"});
+        let job = json!({"id":"a","status":"running","path":"/build","total":20});
+        let failed = interrupted_build(&expected, job.clone()).unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert!(!running(&failed));
+        assert!(failed["total"].is_null());
+        for (key, value) in [
+            ("status", "completed"),
+            ("id", "b"),
+            ("path", "/publish"),
+            ("path", "/sync"),
+        ] {
+            let mut other = job.clone();
+            other[key] = json!(value);
+            assert!(interrupted_build(&expected, other).is_none());
+        }
+    }
     #[test]
     fn cookies_and_csrf_are_bounded_and_exact() {
         let mut headers = HeaderMap::new();

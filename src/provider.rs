@@ -102,7 +102,8 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn is_fresh(&self) -> bool {
-        self.expires_at > now() + 60
+        // Allow a full API invocation before reaching the 60-second refresh window.
+        self.expires_at > now() + 90
     }
     fn from_reply(reply: TokenReply, previous: Option<&str>) -> Result<Self> {
         if reply.access_token.is_empty() {

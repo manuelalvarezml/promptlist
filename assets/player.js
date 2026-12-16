@@ -32,7 +32,10 @@
       body:new URLSearchParams({...values, csrf:csrf || ''}), signal:AbortSignal.timeout(35000)});
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(typeof body.error === 'string' ? body.error : 'Reconnect Spotify to use playback.');
+      if (typeof body.error === 'string') throw new Error(body.error);
+      if (response.status === 401) throw new Error('Reconnect Spotify to use playback.');
+      if (response.status === 409) throw new Error('Player busy. Press Play to retry.');
+      throw new Error('Playback unavailable. Press Play to retry.');
     }
     return response.status === 204 ? null : response.json();
   }

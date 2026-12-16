@@ -2246,9 +2246,9 @@ fn save_preview(
     if !active(&rt, id, job) {
         return Err(message("Operation cancelled."));
     }
-    rt.store
-        .put(account.profile.account(), "preview", preview)?;
-    record_result(&rt, account.profile.account(), preview)
+    // Stage the history result before put flushes both rows in the same cloud commit.
+    record_result(&rt, account.profile.account(), preview)?;
+    rt.store.put(account.profile.account(), "preview", preview)
 }
 
 fn record_result(rt: &Runtime, account: &str, preview: &Preview) -> Result<()> {

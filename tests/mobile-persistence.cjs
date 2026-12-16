@@ -20,9 +20,11 @@ const assert=require('node:assert/strict');
       await viewportContext.addCookies(await context.cookies());
       const viewportPage=await viewportContext.newPage();
       if(width===320) await viewportPage.route('**/api/playback/token',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic SDK connection failure'})}));
+      if(width===390) await viewportPage.route('**/api/playback/token',route=>route.fulfill({status:409,body:'Account update in progress.'}));
       await viewportPage.goto('http://127.0.0.1:8788/');
-      if(width===320) {
-        await viewportPage.waitForFunction(()=>document.querySelector('#playback-status').textContent==='Synthetic SDK connection failure');
+      if(width===320 || width===390) {
+        await viewportPage.waitForFunction(expected=>document.querySelector('#playback-status').textContent===expected,
+          width===320 ? 'Synthetic SDK connection failure' : 'Player busy. Press Play to retry.');
         assert.equal(await viewportPage.locator('.preview-track').first().isEnabled(),true,'track button must allow connection retry while player is hidden');
         await viewportPage.unroute('**/api/playback/token');
       } else await viewportPage.locator('#radio-player[data-fixture-connections="1"]').waitFor({state:'attached'});

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -124,6 +124,9 @@ impl Aws {
     }
 
     pub fn ddb(&self, operation: &str, body: Value) -> Result<Value> {
+        self.ddb_attempt(operation, &body, 0)
+    }
+    fn ddb_attempt(&self, operation: &str, body: &Value, attempt: u32) -> Result<Value> {
         let (status, bytes) = self.request(
             "dynamodb",
             "POST",
@@ -135,17 +138,23 @@ impl Aws {
                     format!("DynamoDB_20120810.{operation}"),
                 ),
             ],
-            serde_json::to_vec(&body)?,
+            serde_json::to_vec(body)?,
         )?;
         if status != 200 {
-            let code = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| {
-                    v["__type"]
-                        .as_str()
-                        .map(|s| s.rsplit('#').next().unwrap_or("Unknown").to_owned())
-                })
+            let error = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+            let code = error["__type"]
+                .as_str()
+                .and_then(|s| s.rsplit('#').next())
                 .unwrap_or_default();
+            // Never retry an ambiguous write or a failed ownership condition.
+            if operation == "TransactWriteItems"
+                && status == 400
+                && attempt < 3
+                && transaction_conflict(code, &error)
+            {
+                std::thread::sleep(Duration::from_millis(50 << attempt));
+                return self.ddb_attempt(operation, body, attempt + 1);
+            }
             return Err(message(format!(
                 "Cloud operation {operation} was not confirmed (HTTP {status}, {code})."
             )));
@@ -303,6 +312,7 @@ impl Aws {
         let until = now() + seconds;
         self.ddb("PutItem",json!({"TableName":self.table,"Item":{"pk":{"S":pk},"sk":{"S":"lock"},"owner":{"S":owner},"expires":{"N":until.to_string()}},"ConditionExpression":"attribute_not_exists(pk) OR expires < :now","ExpressionAttributeValues":{":now":{"N":now().to_string()}}}))?;
         Ok(Lease {
+            writes: Mutex::new(()),
             aws: self.clone(),
             pk: pk.into(),
             owner,
@@ -334,18 +344,59 @@ pub fn decode(item: &Value) -> Result<Value> {
     )?)
 }
 
+fn transaction_conflict(code: &str, error: &Value) -> bool {
+    if code == "TransactionConflictException" {
+        return true;
+    }
+    code == "TransactionCanceledException"
+        && error["CancellationReasons"]
+            .as_array()
+            .is_some_and(|reasons| {
+                reasons.iter().any(|r| r["Code"] == "TransactionConflict")
+                    && reasons
+                        .iter()
+                        .all(|r| matches!(r["Code"].as_str(), Some("TransactionConflict" | "None")))
+            })
+}
+
 pub struct Lease {
+    writes: Mutex<()>,
     pub aws: Arc<Aws>,
     pub pk: String,
     pub owner: String,
     pub until: i64,
 }
 impl Lease {
-    pub fn check(&self) -> Value {
+    // Progress and the spawned builder share a lock item. DynamoDB may cancel
+    // overlapping transactions even when both check the same valid owner.
+    pub fn commit(&self, mut writes: Vec<Value>) -> Result<()> {
+        let _guard = self.writes.lock().unwrap();
+        if now() >= self.until - 3 {
+            return Err(message(
+                "Cloud write lease expired; retry from saved state.",
+            ));
+        }
+        writes.insert(0, self.check());
+        self.aws
+            .ddb("TransactWriteItems", json!({"TransactItems":writes}))?;
+        Ok(())
+    }
+    fn check(&self) -> Value {
         json!({"ConditionCheck":{"TableName":self.aws.table,"Key":key(&self.pk,"lock"),"ConditionExpression":"#o=:o AND expires>=:n","ExpressionAttributeNames":{"#o":"owner"},"ExpressionAttributeValues":{":o":{"S":self.owner},":n":{"N":now().to_string()}}}})
     }
     pub fn release(&self) -> Result<()> {
-        self.aws.ddb("DeleteItem",json!({"TableName":self.aws.table,"Key":key(&self.pk,"lock"),"ConditionExpression":"#o=:o","ExpressionAttributeNames":{"#o":"owner"},"ExpressionAttributeValues":{":o":{"S":self.owner}}}))?;
+        self.aws.ddb("DeleteItem", self.release_request())?;
+        Ok(())
+    }
+    fn release_request(&self) -> Value {
+        json!({"TableName":self.aws.table,"Key":key(&self.pk,"lock"),"ConditionExpression":"#o=:o AND expires>=:n","ExpressionAttributeNames":{"#o":"owner"},"ExpressionAttributeValues":{":o":{"S":self.owner},":n":{"N":now().to_string()}}})
+    }
+    pub fn finish(&self, write: Value) -> Result<()> {
+        let _guard = self.writes.lock().unwrap();
+        self.aws.ddb(
+            "TransactWriteItems",
+            json!({"TransactItems":[write,{"Delete":self.release_request()}]}),
+        )?;
         Ok(())
     }
 }
@@ -424,7 +475,7 @@ impl Mirror {
             )
             .collect();
         for chunk in changed.chunks(90) {
-            let mut writes = vec![lease.check()];
+            let mut writes = Vec::with_capacity(chunk.len() + 1);
             let mut uploads = BTreeMap::new();
             for (sk, row) in chunk {
                 if let Some(row) = row {
@@ -464,8 +515,7 @@ impl Mirror {
                     );
                 }
             }
-            self.aws
-                .ddb("TransactWriteItems", json!({"TransactItems":writes}))?;
+            lease.commit(writes)?;
             for (sk, row) in chunk {
                 self.retention_updates.remove(sk);
                 if let Some(old) = self.objects.remove(sk)
@@ -629,6 +679,23 @@ pub fn import_local(aws: Arc<Aws>, path: &std::path::Path) -> Result<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_only_confirmed_conflicts() {
+        let code = "TransactionCanceledException";
+        let conflict =
+            json!({"CancellationReasons":[{"Code":"None"},{"Code":"TransactionConflict"}]});
+        assert!(transaction_conflict(code, &conflict));
+        assert!(!transaction_conflict("ValidationException", &conflict));
+        assert!(!transaction_conflict(code, &json!({})));
+        for reason in ["ConditionalCheckFailed", "ValidationError", "None"] {
+            let error = json!({"CancellationReasons":[{"Code":"None"},{"Code":reason}]});
+            assert!(!transaction_conflict(code, &error));
+        }
+        assert!(!transaction_conflict(
+            code,
+            &json!({"CancellationReasons":[{"Code":"ConditionalCheckFailed"},{"Code":"TransactionConflict"}]})
+        ));
+    }
     #[test]
     fn projection_roundtrip_keeps_history_and_does_not_double_count_events() {
         let s = crate::store::Store::memory().unwrap();
