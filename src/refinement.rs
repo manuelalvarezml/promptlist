@@ -84,16 +84,18 @@ impl Refinement {
         }
         // Do not turn count-only or relative-energy requests into unrelated tags.
         if count.is_none() && !less && !more || exact.as_ref().is_some_and(Criteria::genre_needed) {
-            if text.contains("instead") {
+            if text.contains("instead") || text.starts_with("just ") || text.starts_with("only ") {
                 plan.tag_groups.clear();
+                plan.genres.clear();
+                plan.energy_target = delta.energy_target;
             }
             for group in delta.tag_groups {
                 if !plan.tag_groups.contains(&group) {
                     plan.tag_groups.push(group);
                 }
             }
-            if !delta.title_terms.is_empty() {
-                plan.title_terms = delta.title_terms;
+            if !delta.genres.is_empty() {
+                plan.genres = delta.genres;
             }
         }
         if plan.tag_groups.len() > 6 {
@@ -115,6 +117,12 @@ mod tests {
             message: message.into(),
             recent_messages: vec![],
         }
+    }
+    #[test]
+    fn just_genre_drops_previous_energy() {
+        let plan = context("just metal").fallback();
+        assert_eq!(plan.genres, ["metal"]);
+        assert_eq!(plan.energy_target, None);
     }
     #[test]
     fn relative_energy_and_counts_preserve_previous_intent() {

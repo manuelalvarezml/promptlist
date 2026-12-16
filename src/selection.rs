@@ -117,6 +117,12 @@ pub fn genre_groups_for(genre: &str) -> Option<Vec<Vec<String>>> {
         "metal" => vec![&[
             "metal",
             "heavy metal",
+            "alternative metal",
+            "nu metal",
+            "groove metal",
+            "melodic death metal",
+            "technical death metal",
+            "djent",
             "thrash metal",
             "death metal",
             "black metal",
@@ -138,8 +144,18 @@ pub fn genre_groups_for(genre: &str) -> Option<Vec<Vec<String>>> {
             "punk rock",
         ]],
         "pop" => vec![&["pop", "synthpop", "synth pop", "indie pop", "dance pop"]],
-        "hip hop" | "hiphop" => vec![&["hip hop", "hiphop", "rap"]],
-        "rap" => vec![&["rap", "hip hop", "hiphop"]],
+        "hip hop" | "hiphop" | "rap" => vec![&[
+            "hip hop",
+            "hiphop",
+            "rap",
+            "cloud rap",
+            "trap",
+            "gangsta rap",
+            "hardcore hip hop",
+            "alternative hip hop",
+            "pop rap",
+            "southern hip hop",
+        ]],
         "jazz" => vec![&["jazz", "bebop", "smooth jazz", "jazz fusion"]],
         "classical" => vec![&["classical", "baroque", "orchestral"]],
         "electronic" => vec![&[
@@ -427,7 +443,7 @@ impl Criteria {
             ));
             out.push(match self.genre_match_scope {
                 GenreMatchScope::TrackOnly => "Last.fm track-level tags only; community labels, not verified acoustic genre".into(),
-                GenreMatchScope::TrackOrArtist => "Last.fm track-level tags preferred; artist-level tags allowed only as a weaker genre prior, not evidence of this track's sound".into(),
+                GenreMatchScope::TrackOrArtist => "Last.fm track-level tags preferred; MusicBrainz and Last.fm artist-level genres are weaker estimates, not recording-level evidence".into(),
             });
         }
         if self.energy_preset.is_some() {
@@ -657,7 +673,7 @@ fn select_inner(
                 check(
                     Some(true),
                     format!(
-                        "Last.fm artist-level genre prior: {tags}; weaker evidence, not a track-level genre claim"
+                        "Community artist-level genre prior: {tags}; weaker evidence, not a track-level genre claim"
                     ),
                 );
             } else {
