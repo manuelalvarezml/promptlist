@@ -24,7 +24,15 @@ def arn(key):
     return {"Fn::GetAtt":[key,"Arn"]}
 
 
+queue = subprocess.check_output(aws + [
+    "cloudformation", "describe-stack-resource", "--stack-name", "promptlist-serverless",
+    "--logical-resource-id", "Failures", "--query", "StackResourceDetail.PhysicalResourceId",
+    "--output", "text"], text=True).strip()
+if not queue.startswith(f"https://sqs.us-east-2.amazonaws.com/{account}/promptlist-serverless-Failures-"):
+    raise SystemExit("Unexpected failure queue")
 policy = [
+    allow("sqs:GetQueueAttributes", f"arn:aws:sqs:us-east-2:{account}:" + queue.split("/")[-1]),
+    allow(["ssm:GetParameter", "ssm:PutParameter"], param+"queue-checkpoint"),
     allow("cloudwatch:GetMetricStatistics","*"),
     allow("logs:FilterLogEvents",[logs+n+":*" for n in ("api","worker")]),
     allow(["logs:CreateLogStream","logs:PutLogEvents"],logs+"monitor:*"),
@@ -39,10 +47,14 @@ resources = dict(
     Role=role,
     Logs=resource("Logs::LogGroup", LogGroupName="/aws/lambda/"+name,RetentionInDays=7),
     Monitor=resource("Lambda::Function",FunctionName=name,Role=arn("Role"),Runtime="python3.13",
-                     Handler="index.handler",Timeout=60,MemorySize=256,
+                     Environment={"Variables":{"QUEUE_URL":queue}}, Handler="index.handler",Timeout=60,MemorySize=256,
                      Code=dict(ZipFile=Path("deploy/monitor.py").read_text())),
-    Timer=resource("Events::Rule",ScheduleExpression="rate(10 minutes)",
+    Timer=resource("Events::Rule",ScheduleExpression="rate(5 minutes)",
                    Targets=[dict(Id="Monitor",Arn=arn("Monitor"))]),
+    QueueTimer=resource("Events::Rule",ScheduleExpression="rate(5 minutes)",
+                        Targets=[dict(Id="Tracker",Arn=arn("Monitor"),Input=json.dumps(dict(task="queue")))]),
+    QueuePermission=resource("Lambda::Permission",FunctionName=name,Action="lambda:InvokeFunction",
+                             Principal="events.amazonaws.com",SourceArn=arn("QueueTimer")),
     Permission=resource("Lambda::Permission",FunctionName=name,Action="lambda:InvokeFunction",
                         Principal="events.amazonaws.com",SourceArn=arn("Timer")))
 resources["Monitor"]["DependsOn"]="Logs"
