@@ -120,13 +120,35 @@ def rollout(folder, binary):
         raise
 
 
+def notify(text):
+    hook = subprocess.check_output([
+        "aws", "ssm", "get-parameter", "--name", "/promptlist/monitor/slack",
+        "--with-decryption", "--query", "Parameter.Value", "--output", "text"
+    ], text=True).strip()
+    with urlopen(Request(hook, json.dumps(dict(text=text)).encode(),
+                         {"Content-Type": "application/json"}), timeout=10) as response:
+        if response.read().strip() != b"ok":
+            raise RuntimeError("Slack notification failed")
+
+
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp)
-        token = folder / "oidc"
-        request = Request(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com",
-                          headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
-        with urlopen(request, timeout=15) as response:
-            token.write_text(json.load(response)["value"])
-        os.environ["AWS_WEB_IDENTITY_TOKEN_FILE"] = str(token)
-        rollout(folder, Path("target/x86_64-unknown-linux-musl/release/bootstrap").read_bytes())
+    import sys
+    if sys.platform != "darwin" or sys.argv[1:] != ["--production"]:
+        raise SystemExit("Manual Mac release only: --production")
+    os.environ.update(AWS_PROFILE="manueldev", AWS_REGION="us-east-2")
+    def output(*args):
+        return subprocess.check_output(args, text=True).strip()
+    if not output("aws", "sts", "get-caller-identity", "--query", "Arn", "--output", "text").endswith("3649:user/manuel-web"):
+        raise SystemExit("Wrong AWS identity")
+    sha = output("git", "rev-parse", "HEAD")
+    if output("git", "status", "--porcelain") or sha != output("git", "ls-remote", "origin", "refs/heads/main").split()[0]:
+        raise SystemExit("Require clean current main")
+    try:
+        subprocess.run(["cargo", "zigbuild", "--locked", "--offline", "--release",
+                        "--target", "x86_64-unknown-linux-musl", "--bin", "bootstrap"], check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout(Path(tmp), Path("target/x86_64-unknown-linux-musl/release/bootstrap").read_bytes())
+    except Exception:
+        notify("Promptlist production deployment failed: " + sha[:10])
+        raise
+    notify("Promptlist production deployed: " + sha[:10])

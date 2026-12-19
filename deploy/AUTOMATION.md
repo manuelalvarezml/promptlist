@@ -1,15 +1,25 @@
 # Promptlist production
 
-Merge through PRs only. A push to main (including a merge) runs Deploy
-Promptlist; manual dispatch on main retries the current revision. Superseded
-queued builds can be skipped. No build artifacts or credentials are published.
+PRs and main run Tests only. GitHub deployment permission removed. CI alerts
+uses workflow_run without checkout and PROMPTLIST_SLACK (same Promptlist-only
+hook as /promptlist/monitor/slack SecureString). Compare latest completed
+same repo/branch/event in last 100 runs. To drill, dispatch Tests on main with
+failure then recovery, awaiting CI alerts each time. No regular green messages.
 
-The repository variable PROMPTLIST_DEPLOY_ROLE points to promptlist-main-deploy
-in us-east-2's deployment account. IAM trusts token.actions.githubusercontent.com
-for sts.amazonaws.com and the exact immutable repository subject with
-:ref:refs/heads/main. Only lambda:GetFunction and lambda:UpdateFunctionCode on
-promptlist-worker and promptlist-api are granted. Treat all main code and
-dependencies as trusted production code. Never enable shell tracing or AWS
+After CI passes on clean main, Codex on the Mac runs:
+
+    PATH="$PWD/.deploy/cross-tools/bin:$PATH" RUSTC="$PWD/.deploy/rustc-1.89.0-aarch64-apple-darwin/rustc/bin/rustc" python3 -B deploy/rollout.py --production
+
+Reconcile monitoring with python3 deploy/install_monitor.py (manueldev,
+manuel-web, Ohio). EventBridge runs promptlist-monitor every ten minutes.
+Twelve-minute overlapping windows check public health, Lambda errors,
+throttling, URL 5xx and fixed operational log markers. Recovery means
+the signal disappeared, not that an individual job was retried. Only
+category changes go to private #promptlist. Invoke monitor with JSON drill
+set to failure then recovery for a separate synthetic SSM state. Monitor
+outages or Slack failures can interrupt delivery; inspect CloudWatch logs.
+At light usage ~4320 probes/month, no custom metrics or persistent hosts.
+Never enable shell tracing or AWS
 debug logs; GetFunction includes private configuration and a signed URL.
 
 This is code-only. The worker and API must start on the same package. The

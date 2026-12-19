@@ -227,6 +227,9 @@ async fn security(State(app): State<App>, request: Request, next: Next) -> Respo
     });
     let started = Instant::now();
     let mut response = next.run(request).await;
+    if response.status().is_server_error() {
+        eprintln!("Promptlist: API 5xx");
+    }
     if let (Some(account), Some(kind)) = (actor, event_kind) {
         let rt = app.runtime.lock().unwrap();
         audit_event(
@@ -838,6 +841,7 @@ fn finish(app: &App, id: &str, job: &str, result: Result<()>, success: &str) {
         if result.is_ok() {
             "completed"
         } else {
+            eprintln!("Promptlist: job failed");
             "failed"
         },
         result.as_ref().err().map(ToString::to_string),

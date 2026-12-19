@@ -1,0 +1,36 @@
+name: CI alerts
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+permissions:
+  actions: read
+jobs:
+  alert:
+    runs-on: ubuntu-24.04
+    if: contains(fromJSON('["failure","success","timed_out"]'), github.event.workflow_run.conclusion)
+    steps:
+      - name: Notify failures and recoveries without checking out PR code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOOK: ${{ secrets.PROMPTLIST_SLACK }}
+        run: |
+          python3 - <<'PY'
+          import os,json,subprocess,urllib.request
+          run=json.load(open(os.environ['GITHUB_EVENT_PATH']))['workflow_run']
+          repo=os.environ['GITHUB_REPOSITORY']
+          url=f"repos/{repo}/actions/workflows/{run['workflow_id']}/runs?status=completed&per_page=100"
+          runs=json.loads(subprocess.check_output(['gh','api',url]))['workflow_runs']
+          prior=next((r for r in runs if r['run_number']<run['run_number']
+                      and r['event']==run['event'] and r['head_branch']==run['head_branch']
+                      and r['head_repository'] and run['head_repository']
+                      and r['head_repository']['id']==run['head_repository']['id']
+                      and r['conclusion'] in ('failure','success','timed_out')),None)
+          failed=run['conclusion']!='success'
+          if failed == bool(prior and prior['conclusion']!='success'):
+              quit()
+          label='failed' if failed else 'recovered'
+          text=f"Promptlist Tests {label}: https://github.com/{repo}/actions/runs/{run['id']}"
+          req=urllib.request.Request(os.environ['HOOK'],json.dumps(dict(text=text)).encode(),{'Content-Type':'application/json'})
+          urllib.request.urlopen(req,timeout=10)
+          PY
