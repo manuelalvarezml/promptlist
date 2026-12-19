@@ -131,6 +131,14 @@ def notify(text):
             raise RuntimeError("Slack notification failed")
 
 
+def require_green(sha):
+    runs = json.loads(subprocess.check_output([
+        "gh", "api", "repos/manuelalvarezml/promptlist/actions/workflows/ci.yml/runs"
+        f"?event=push&branch=main&head_sha={sha}"], text=True))["workflow_runs"]
+    if not runs or runs[0]["head_sha"] != sha or runs[0]["conclusion"] != "success":
+        raise RuntimeError("Release requires passing main checks for this commit")
+
+
 if __name__ == "__main__":
     import sys
     if sys.platform != "darwin" or sys.argv[1:] != ["--production"]:
@@ -144,6 +152,7 @@ if __name__ == "__main__":
     if output("git", "status", "--porcelain") or sha != output("git", "ls-remote", "origin", "refs/heads/main").split()[0]:
         raise SystemExit("Require clean current main")
     try:
+        require_green(sha)
         subprocess.run(["cargo", "zigbuild", "--locked", "--offline", "--release",
                         "--target", "x86_64-unknown-linux-musl", "--bin", "bootstrap"], check=True)
         with tempfile.TemporaryDirectory() as tmp:
