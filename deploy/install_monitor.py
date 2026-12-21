@@ -30,7 +30,17 @@ queue = subprocess.check_output(aws + [
     "--output", "text"], text=True).strip()
 if not queue.startswith(f"https://sqs.us-east-2.amazonaws.com/{account}/promptlist-serverless-Failures-"):
     raise SystemExit("Unexpected failure queue")
+table = subprocess.check_output(aws + [
+    "cloudformation", "describe-stack-resource", "--stack-name", "promptlist-serverless",
+    "--logical-resource-id", "State", "--query", "StackResourceDetail.PhysicalResourceId",
+    "--output", "text"], text=True).strip()
+if not table.startswith("promptlist-serverless-State-"):
+    raise SystemExit("Unexpected state table")
 policy = [
+    dict(Effect="Allow", Action="dynamodb:GetItem",
+         Resource=f"arn:aws:dynamodb:us-east-2:{account}:table/{table}",
+         Condition={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["budget"]},
+                    "Null": {"dynamodb:LeadingKeys": "false"}}),
     allow("sqs:GetQueueAttributes", f"arn:aws:sqs:us-east-2:{account}:" + queue.split("/")[-1]),
     allow(["ssm:GetParameter", "ssm:PutParameter"], param+"queue-checkpoint"),
     allow("cloudwatch:GetMetricStatistics","*"),
@@ -47,7 +57,7 @@ resources = dict(
     Role=role,
     Logs=resource("Logs::LogGroup", LogGroupName="/aws/lambda/"+name,RetentionInDays=7),
     Monitor=resource("Lambda::Function",FunctionName=name,Role=arn("Role"),Runtime="python3.13",
-                     Environment={"Variables":{"QUEUE_URL":queue}}, Handler="index.handler",Timeout=60,MemorySize=256,
+                     Environment={"Variables":{"QUEUE_URL":queue, "STATE_TABLE":table}}, Handler="index.handler",Timeout=60,MemorySize=256,
                      Code=dict(ZipFile=Path("deploy/monitor.py").read_text())),
     Timer=resource("Events::Rule",ScheduleExpression="rate(5 minutes)",
                    Targets=[dict(Id="Monitor",Arn=arn("Monitor"))]),

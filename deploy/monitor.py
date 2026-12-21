@@ -8,20 +8,34 @@ import urllib.request as http
 PREFIX = "/promptlist/monitor/"
 
 
+class NoRedirect(http.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 def observe(session, now):
+    # Never follow a redirect to /, which creates a session on every fresh GET.
+    opener = http.build_opener(NoRedirect())
     issues = []
     try:
-        with http.urlopen("https://promptlist.lat/health", timeout=6) as resp:
+        with opener.open("https://promptlist.lat/health", timeout=6) as resp:
             if resp.read().strip() != b"ok":
                 issues.append("availability")
     except OSError:
         issues.append("availability")
     try:
-        with http.urlopen("https://promptlist.lat/", timeout=6) as page:
-            if b"<title>Promptlist" not in page.read(65536):
+        with opener.open("https://promptlist.lat/privacy", timeout=6) as page:
+            if b"<title>Promptlist / Privacy</title>" not in page.read(65536):
                 issues.append("website")
     except OSError:
         issues.append("website")
+    # Mirror the UTC day and admission limit in src/web/serverless.rs.
+    budget = session.client("dynamodb").get_item(
+        TableName=os.environ["STATE_TABLE"], ConsistentRead=True,
+        Key={"pk": {"S": "budget"}, "sk": {"S": f"anonymous#{int(now.timestamp()) // 86400}"}},
+        ProjectionExpression="#used", ExpressionAttributeNames={"#used": "used"})
+    if int(budget.get("Item", {}).get("used", {}).get("N", "0")) >= 100:
+        issues.append("anonymous session limit")
     cw = session.client("cloudwatch")
     logs = session.client("logs")
     start = now - dt.timedelta(minutes=12)
