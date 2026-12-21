@@ -12,7 +12,10 @@ The release command requires a clean Mac checkout matching remote main and a suc
 
 Reconcile monitoring with python3 deploy/install_monitor.py (manueldev,
 manuel-web, Ohio). EventBridge runs promptlist-monitor every five minutes.
-Twelve-minute overlapping windows check the website, public health, Lambda errors,
+Probe GET /privacy and /health without redirects. GET / creates an anonymous session.
+Read only the budget partition via GetItem to alert at 100 anonymous sessions
+per UTC day. Keep this threshold aligned with src/web/serverless.rs.
+Twelve-minute overlapping windows check Lambda errors,
 throttling, URL 5xx and fixed operational log markers. Recovery means
 the signal disappeared, not that an individual job was retried. Only
 category changes go to private #promptlist. Invoke monitor with JSON drill
