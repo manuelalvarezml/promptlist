@@ -41,6 +41,9 @@ pub struct App {
     quota: Arc<AtomicBool>,
 }
 struct Runtime {
+    // Each Lambda invocation restores exactly one browser. Local multi-user
+    // runtimes leave this unset so concurrent browsers never share a visit.
+    visit: Option<std::cell::RefCell<privacy::Visit>>,
     store: Store,
     sessions: HashMap<String, Session>,
     last_views: HashMap<String, String>,
@@ -121,6 +124,7 @@ impl App {
             config: Arc::new(config),
             runtime: Arc::new(Mutex::new(Runtime {
                 store,
+                visit: None,
                 sessions: HashMap::new(),
                 last_views: HashMap::new(),
             })),
@@ -270,10 +274,13 @@ fn audit_event(
     account: &str,
     kind: &str,
     run: Option<&str>,
-    detail: serde_json::Value,
+    mut detail: serde_json::Value,
 ) {
     if matches!(kind, "view" | "playback_start") && !privacy::analytics_enabled(rt, account) {
         return;
+    }
+    if let Some(visit) = &rt.visit {
+        visit.borrow_mut().stamp(&mut detail, now());
     }
     if history::event(&rt.store.db, account, kind, run, detail).is_err() {
         eprintln!("Promptlist: local audit event could not be stored.");
@@ -760,7 +767,8 @@ async fn callback(
                 s.csrf = provider::random_secret();
                 s.notice = Some("Spotify connected.".into());
                 let account = s.account.as_ref().unwrap().profile.account().to_owned();
-                if history::ensure_user(&rt.store.db, &account).is_ok() {
+                // Lambda records the login once, after attaching the account partition.
+                if rt.visit.is_none() && history::ensure_user(&rt.store.db, &account).is_ok() {
                     record_login(&mut rt, &id, &account, &headers);
                 }
             }

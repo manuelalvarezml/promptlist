@@ -11,7 +11,7 @@ pub(super) async fn notice() -> Html<String> {
         h1 {"Privacy & cookies"}
         p {"We use an essential, first-party session cookie to keep this device signed in for up to 90 days. Signing out, clearing cookies, or revoked Spotify access can require reconnecting sooner."}
         p {"Your Spotify account ID, library snapshot, playlist requests and results are stored privately in AWS. Reconnecting on another device restores the same saved library. Spotify credentials never appear in analytics."}
-        p {"Login security records include time, a random device identifier and coarse browser/device type. We do not fingerprint your device or store its raw browser header or IP address in app analytics. Operational action records are kept for 90 days; daily aggregate counts for one year. Saved libraries and prompt history remain until you delete your account data."}
+        p {"Login security records include time, a random device identifier and coarse browser/device type. We do not fingerprint your device or store its raw browser header or IP address in app analytics. Recorded actions are linked by a random visit ID that changes after 30 minutes without a recorded action or on sign-in. Operational action records are kept for 90 days; daily aggregate counts for one year. Saved libraries and prompt history remain until you delete your account data."}
         p {"Optional navigation and player-action analytics are off by default. You can enable or withdraw them in Settings & privacy. Operational security, request and playlist-edit records remain necessary to run and debug the service."}
         p {"OpenAI interprets your request text, not your Spotify library. Last.fm and ReccoBeats receive limited track identifiers or artist/title information for matching. Reusable evidence respects each provider's retention restrictions. Spotify playback contacts Spotify and follows its own privacy settings."}
         p {"There are no advertising cookies, pixels or audience uploads. Your music library and Spotify-derived activity are not used to target advertising. Deleting account data in Settings removes stored libraries, history, evidence and account records; signing out alone does not."}
@@ -88,6 +88,9 @@ pub(super) fn record_login(rt: &mut Runtime, sid: &str, account: &str, headers: 
         .ok()
         .flatten()
         .is_some_and(|s| s.completed_at.is_some());
+    if let Some(visit) = &mut rt.visit {
+        *visit.get_mut() = Visit::default();
+    }
     let session = rt.sessions.get_mut(sid).unwrap();
     session.auto_sync_pending = !has_snapshot;
     session.created = now();
@@ -184,4 +187,42 @@ mod tests {
         assert!(!value.contains("18_0"));
         assert!(!value.contains("604.1"));
     }
+}
+
+pub(super) const VISIT_GAP: i64 = 30 * 60;
+
+/// Independent of cookies, login tokens, CSRF secrets and device identifiers.
+/// Only permitted events advance this clock. Polling cannot keep a visit open.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Visit {
+    id: String,
+    last: i64,
+}
+
+impl Visit {
+    pub(super) fn stamp(&mut self, detail: &mut serde_json::Value, at: i64) {
+        if self.id.is_empty() || at - self.last >= VISIT_GAP {
+            self.id = provider::random_secret();
+        }
+        self.last = at;
+        detail["visit"] = serde_json::json!(self.id);
+    }
+}
+
+#[test]
+fn visit_survives_worker_restore_and_expires_at_inactivity_boundary() {
+    let mut visit = Visit::default();
+    let mut detail = serde_json::json!({"operation":"build"});
+    visit.stamp(&mut detail, 100);
+    let first = detail["visit"].clone();
+    assert!(first.as_str().is_some_and(|s| !s.is_empty()));
+    let mut restored: Visit =
+        serde_json::from_value(serde_json::to_value(&visit).unwrap()).unwrap();
+    restored.stamp(&mut detail, 100 + VISIT_GAP - 1);
+    assert_eq!(first, detail["visit"]);
+    restored.stamp(&mut detail, 100 + 2 * VISIT_GAP - 1);
+    assert_ne!(first, detail["visit"]);
+    assert_eq!(detail["operation"], "build");
+    Visit::default().stamp(&mut detail, 100);
+    assert_ne!(first, detail["visit"]);
 }

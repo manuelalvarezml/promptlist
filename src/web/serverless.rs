@@ -9,6 +9,8 @@ use tower::ServiceExt;
 
 #[derive(Serialize, Deserialize)]
 struct SavedSession {
+    #[serde(default)]
+    visit: privacy::Visit,
     #[serde(default = "provider::random_secret")]
     device_id: String,
     #[serde(default)]
@@ -118,7 +120,9 @@ async fn restore_session(app: &App, sid: &str, saved: SavedSession) {
             verifier: oauth2::PkceCodeVerifier::new(p.verifier),
             created: Instant::now() - Duration::from_secs((now() - p.created).max(0) as u64),
         });
-    app.runtime.lock().unwrap().sessions.insert(
+    let mut rt = app.runtime.lock().unwrap();
+    rt.visit = Some(saved.visit.into());
+    rt.sessions.insert(
         sid.into(),
         Session {
             device_id: saved.device_id,
@@ -143,6 +147,11 @@ async fn save_session(app: &App, aws: &Aws, sid: &str, generation: Option<String
         };
         (
             SavedSession {
+                visit: rt
+                    .visit
+                    .as_ref()
+                    .map(|v| v.borrow().clone())
+                    .unwrap_or_default(),
                 device_id: s.device_id.clone(),
                 auto_sync_pending: s.auto_sync_pending,
                 csrf: s.csrf.clone(),
