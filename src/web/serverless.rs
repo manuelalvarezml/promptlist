@@ -1,5 +1,7 @@
 //! Lambda HTTP adapter and durable, single-account worker execution.
 use super::*;
+#[path = "observatory.rs"]
+mod observatory;
 use crate::cloud::{Aws, Lease, decode, hash, item};
 use axum::body::{Body, to_bytes};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -29,6 +31,10 @@ struct SavedPending {
     state: String,
     verifier: String,
     created: i64,
+}
+
+pub(super) fn is_owner(account: &str) -> bool {
+    observatory::pinned(account, option_env!("PROMPTLIST_OWNER_SHA256"))
 }
 
 fn account_pk(account: &str) -> String {
@@ -90,7 +96,9 @@ fn load_session(aws: &Aws, sid: &str) -> Result<Option<SavedSession>> {
             .get(&account_pk(profile.account()), "control")?
             .map(|v| decode(&v))
             .transpose()?;
-        if control.as_ref().and_then(|c| c["generation"].as_str()) != session.generation.as_deref()
+        if session.generation.as_deref().is_none_or(str::is_empty)
+            || control.as_ref().and_then(|c| c["generation"].as_str())
+                != session.generation.as_deref()
         {
             return Ok(None);
         };
@@ -379,6 +387,9 @@ pub async fn handle(event: Value) -> Result<Value> {
     } else {
         None
     };
+    if path == "/observatory" || path.starts_with("/observatory/") {
+        return observatory::serve(&aws, &config, saved.as_ref(), method, path, query, &headers);
+    }
     if saved
         .as_ref()
         .and_then(|s| s.profile.as_ref())
