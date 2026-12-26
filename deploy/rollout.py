@@ -153,6 +153,11 @@ if __name__ == "__main__":
         raise SystemExit("Require clean current main")
     try:
         require_green(sha)
+        # Set deliberately by the operator, independent of the beta allowlist.
+        pin = Path(".deploy/observatory-owner.sha256").read_text().strip()
+        if len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
+            raise RuntimeError("Invalid private Observatory owner pin")
+        os.environ["PROMPTLIST_OWNER_SHA256"] = pin
         subprocess.run(["cargo", "zigbuild", "--locked", "--offline", "--release",
                         "--target", "x86_64-unknown-linux-musl", "--bin", "bootstrap"], check=True)
         with tempfile.TemporaryDirectory() as tmp:

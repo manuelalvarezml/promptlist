@@ -271,6 +271,9 @@ pub(super) fn render(
                     button.quiet.account-trigger popovertarget="account-menu" aria-label="Account menu" {span.dot.online {} (account_name) img src="/icons/arrow-down" alt="" width="14" height="14";}
                     div.account-popover id="account-menu" popover="auto" {
                         a href="/?tab=settings" {"Settings & privacy"}
+                        @if s.account.as_ref().is_some_and(|a| serverless::is_owner(a.profile.account())) {
+                            a href="/observatory" {"Observatory"}
+                        }
                         (action_form(&s.csrf,"/sync",sync_label,"quiet",running))
                         (action_form(&s.csrf,"/logout","Sign out","quiet",false))
                         a.danger href="/?tab=settings#delete-data" {"Delete local data..."}

@@ -53,3 +53,31 @@ metrics. Longer outages can miss arrivals. Concurrent delivery or a failed
 checkpoint after a successful Slack post can result in duplicates.
 Invoke promptlist-monitor with {"task":"queue-drill"} for a labeled test
 using in-memory counts. The drill never reads or modifies production jobs.
+
+## Observatory
+
+The hosted account menu links to /observatory for the pinned owner. Pin the
+verified Spotify account key once by storing the lowercase SHA-256 hex digest
+of UTF-8 "promptlist-owner:" followed by the exact account key in the private
+mode-0600 file .deploy/observatory-owner.sha256. Never derive the pin from
+the first visitor or automatically from the beta allowlist. Keep the file out
+of source control. The Mac release runner requires it. Builds without the
+compile-time pin deny every dashboard request. To rotate, verify the intended
+account independently, replace the private pin and rebuild both functions.
+
+Only a live, generation-checked hosted session for that account may read the
+dashboard. Open it from the account menu or a bookmark. Cross-site requests
+are rejected. The dashboard reads only the audit identity and event row
+prefixes of currently allowed accounts, without scanning sessions, taking a
+lease or calling external providers. Account labels and URLs are pseudonymous.
+There is no action endpoint, client script or third-party resource.
+
+All times are UTC. Measures use retained signed-in events over 90 days.
+First seen is relative to that window. A tracked session uses the random
+visit ID saved across requests and worker execution. Legacy records split
+at sign-in, after sign-out or at a gap of 30 minutes. Session span measures
+only observed activity. Consent still controls navigation and playback.
+An open tab by itself generates no events. The error list covers recorded
+job failures and HTTP errors. Check Slack and CloudWatch for failures outside
+the account audit log. Review costs and pagination before expanding the
+private beta because each view reads retained events for all allowed users.
