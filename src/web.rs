@@ -287,7 +287,7 @@ async fn security(State(app): State<App>, request: Request, next: Next) -> Respo
             "cross-origin-opener-policy",
             "same-origin-allow-popups".parse().unwrap(),
         );
-        headers.insert("content-security-policy","default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; connect-src 'self' https://accounts.google.com/gsi/; style-src 'self' https://accounts.google.com/gsi/style; font-src 'self'; img-src 'self'; frame-src https://accounts.google.com/gsi/; form-action 'self' https://accounts.spotify.com; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+        headers.insert("content-security-policy","default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; connect-src 'self' https://accounts.google.com/gsi/; style-src 'self' https://accounts.google.com/gsi/style; font-src 'self'; img-src 'self' data:; frame-src https://accounts.google.com/gsi/; form-action 'self' https://accounts.spotify.com; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
     } else {
         headers.insert("content-security-policy","default-src 'none'; script-src 'self' https://sdk.scdn.co; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' https://i.scdn.co https://*.scdn.co; frame-src https://sdk.scdn.co; form-action 'self' https://accounts.spotify.com; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
     }
@@ -385,7 +385,7 @@ fn authorize(rt: &Runtime, headers: &HeaderMap, action: &Action) -> Result<Strin
 }
 
 fn error_response(error: crate::Error) -> Response {
-    (StatusCode::BAD_REQUEST,Html(html!{(DOCTYPE) html {head {meta charset="utf-8";meta name="viewport" content="width=device-width, initial-scale=1";link rel="stylesheet" href="/style.css";title {"Promptlist"}} body {main {h1 {"Request stopped"} p {(error.to_string())} a href="/" {"Return to library"}}}}}.into_string())).into_response()
+    (StatusCode::BAD_REQUEST,Html(html!{(DOCTYPE) html {head {meta charset="utf-8";meta name="viewport" content="width=device-width, initial-scale=1";link rel="stylesheet" href=(STYLE_URL.as_str());title {"Promptlist"}} body {main {h1 {"Request stopped"} p {(error.to_string())} a href="/" {"Return to library"}}}}}.into_string())).into_response()
 }
 fn notice(app: &App, id: &str, text: String) {
     if let Some(s) = app.runtime.lock().unwrap().sessions.get_mut(id) {
@@ -658,6 +658,16 @@ async fn home(
     }
     response
 }
+
+// Browsers cache these responses for an hour. Key each URL by the bytes
+// served by this binary so an old controller cannot hide a new login option.
+fn asset_url(path: &str, content: &str) -> String {
+    format!("{path}?v={}", &crate::cloud::hash(content)[..16])
+}
+static STYLE_URL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| asset_url("/style.css", include_str!("../assets/style.css")));
+static APP_URL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| asset_url("/app.js", include_str!("../assets/app.js")));
 
 async fn style() -> impl IntoResponse {
     (
@@ -4246,7 +4256,9 @@ mod tests {
         .unwrap();
         assert!(!html.contains("<script>"));
         assert!(!html.contains("http-equiv=\"refresh\""));
-        assert!(html.contains("src=\"/app.js\""));
+        assert!(html.contains(&format!("src=\"{}\"", APP_URL.as_str())));
+        assert!(html.contains(&format!("href=\"{}\"", STYLE_URL.as_str())));
+        assert_ne!(asset_url("/app.js", "old"), asset_url("/app.js", "new"));
         assert!(!html.contains(&"a".repeat(32)));
         assert!(html.contains("Connect Spotify"));
     }

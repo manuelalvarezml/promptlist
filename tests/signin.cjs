@@ -14,6 +14,9 @@ const url='http://127.0.0.1:8788/';
     const errors=[];
     page.on('pageerror',e=>errors.push(e.message));
     await page.route('**/*',route=>{
+      // Simulate a returning browser holding the previous one-hour cache.
+      if (route.request().url() === url+'app.js' || route.request().url() === url+'style.css')
+        return route.fulfill({status:200,body:''});
       if(route.request().url().startsWith(url))return route.continue();
       if(route.request().url()==='https://accounts.google.com/gsi/client'){
         return route.fulfill({contentType:'text/javascript',body:`
@@ -41,7 +44,9 @@ const url='http://127.0.0.1:8788/';
     };
     for (const width of [1440,390,320]){
       await page.setViewportSize({width,height:width===320?568:800});
-      await page.goto(url);
+      const response=await page.goto(url);
+      assert.match(response.headers()['content-security-policy'],/img-src 'self' data:;/);
+      assert.match(await page.locator('link[rel=stylesheet]').getAttribute('href'),/^\/style\.css\?v=[0-9a-f]{16}$/);
       await page.getByText('Continue with Google').waitFor();
       await fits();
       assert(await page.evaluate(()=>document.querySelector('.signin-panel').getBoundingClientRect().top >= document.querySelector('main').getBoundingClientRect().top));

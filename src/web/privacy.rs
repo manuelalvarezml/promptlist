@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub(super) async fn notice() -> Html<String> {
     Html(maud::html! { (maud::DOCTYPE) html lang="en" { head {
         meta charset="utf-8"; meta name="viewport" content="width=device-width, initial-scale=1";
-        title {"Promptlist / Privacy"} link rel="stylesheet" href="/style.css";
+        title {"Promptlist / Privacy"} link rel="stylesheet" href=(STYLE_URL.as_str());
     } body {main class="privacy-notice" {
         a.brand.wordmark href="/" {"promptlist"}
         h1 {"Privacy & cookies"}
