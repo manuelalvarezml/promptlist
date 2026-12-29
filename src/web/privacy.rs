@@ -2,7 +2,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-pub(super) async fn notice() -> Html<String> {
+pub(super) async fn notice(State(app): State<App>) -> Html<String> {
+    let google = app.config.google_client_id.is_some();
+    let email = app.config.email_sender.is_some();
     Html(maud::html! { (maud::DOCTYPE) html lang="en" { head {
         meta charset="utf-8"; meta name="viewport" content="width=device-width, initial-scale=1";
         title {"Promptlist / Privacy"} link rel="stylesheet" href=(STYLE_URL.as_str());
@@ -11,7 +13,15 @@ pub(super) async fn notice() -> Html<String> {
         h1 {"Privacy & cookies"}
         p {"We use an essential, first-party session cookie to keep this device signed in for up to 90 days. Signing out, clearing cookies, or revoked Spotify access can require reconnecting sooner."}
         p {"Your Spotify account ID, library snapshot, playlist requests and results are stored privately in AWS. Reconnecting on another device restores the same saved library. Spotify credentials never appear in analytics."}
-        p {"If you use Google, its sign-in button contacts Google and we verify your Google account ID. We send six-digit codes through Amazon SES. Codes expire after ten minutes. Your email is used during verification. We keep a hash of each linked identifier until you remove the link or delete your data. The shared Spotify authorization expires after 90 days unless you renew it. Sign out ends this session. Remove linked sign-ins in Settings to erase the links and their shared authorization."}
+        @if google {
+            p {"The Google sign-in button contacts Google. If you use it, we verify your Google account ID."}
+        }
+        @if email {
+            p {"We use your email address to send a six-digit sign-in code through Amazon SES. The code expires after ten minutes."}
+        }
+        @if google || email {
+            p {"We keep a hash of each linked identifier until you remove the link or delete your data. The shared Spotify authorization expires after 90 days unless you renew it. Signing out ends this session. Remove linked sign-ins in Settings to erase the links and their shared authorization."}
+        }
         p {"Login security records include time, a random device identifier and coarse browser/device type. We do not fingerprint your device or store its raw browser header or IP address in app analytics. Recorded actions are linked by a random visit ID that changes after 30 minutes without a recorded action or on sign-in. Operational action records are kept for 90 days; daily aggregate counts for one year. Saved libraries and prompt history remain until you delete your account data."}
         p {"Optional navigation and player-action analytics are off by default. You can enable or withdraw them in Settings & privacy. Operational security, request and playlist-edit records remain necessary to run and debug the service."}
         p {"OpenAI interprets your request text, not your Spotify library. Last.fm and ReccoBeats receive limited track identifiers or artist/title information for matching. Reusable evidence respects each provider's retention restrictions. Spotify playback contacts Spotify and follows its own privacy settings."}

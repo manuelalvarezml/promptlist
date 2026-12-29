@@ -129,7 +129,10 @@ fn load_session(aws: &Aws, sid: &str) -> Result<Option<SavedSession>> {
     Ok(Some(session))
 }
 
-async fn restore_session(app: &App, sid: &str, saved: SavedSession) {
+async fn restore_session(app: &App, sid: &str, mut saved: SavedSession) {
+    if saved.login.discard_disabled_proof(&app.config) {
+        saved.pending = None;
+    }
     let account = match (saved.profile, saved.tokens) {
         (Some(profile), Some(tokens)) => Some(Arc::new(Account {
             profile,
@@ -409,7 +412,7 @@ pub async fn handle(event: Value) -> Result<Value> {
             .oneshot(request(method, &uri, &headers, bytes)?)
             .await
             .unwrap();
-        if path != "/health" && reply.status().is_success() {
+        if !matches!(path, "/health" | "/privacy") && reply.status().is_success() {
             reply.headers_mut().insert(
                 header::CACHE_CONTROL,
                 "public, max-age=3600".parse().unwrap(),

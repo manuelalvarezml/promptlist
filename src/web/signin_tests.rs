@@ -90,16 +90,53 @@ fn test_delivery_cannot_be_enabled_in_hosted_mode() {
 }
 
 #[tokio::test]
+async fn privacy_describes_only_configured_sign_in_methods() {
+    for google in [true, false] {
+        for email in [true, false] {
+            let (mut app, _dir) = test_app();
+            let config = Arc::get_mut(&mut app.config).unwrap();
+            config.google_client_id = google.then(|| "test.apps.googleusercontent.com".into());
+            config.email_sender = email.then(|| "noreply@example.test".into());
+            let Html(notice) = privacy::notice(State(app)).await;
+            assert!(notice.contains("Your Spotify account"));
+            assert_eq!(notice.contains("Google"), google);
+            assert_eq!(notice.contains("Amazon SES"), email);
+            assert_eq!(notice.contains("linked identifier"), google || email);
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_to_spotify_only_discards_unfinished_links() {
+    let (app, _dir) = test_app();
+    let email = "test@example.test";
+    for method in ["google", "email"] {
+        let mut login = Login {
+            proof: Some(Proof::new(method, "example", email.into())),
+            ..Default::default()
+        };
+        assert!(login.discard_disabled_proof(&app.config));
+        assert!(login.show_options());
+    }
+    let mut login = Login {
+        challenge: Some(Challenge::issue("browser", email.into(), "123456")),
+        ..Default::default()
+    };
+    assert!(!login.discard_disabled_proof(&app.config));
+    assert!(login.show_options());
+}
+
+#[tokio::test]
 async fn disabled_methods_and_unsigned_requests_cannot_send() {
     let (mut app, dir) = test_app();
     let (id, csrf, html) = open(&app).await;
     assert!(!html.contains("/auth/email") && !html.contains("/auth/google"));
-    for path in ["/auth/email/send", "/auth/google"] {
+    for path in ["/auth/email/send", "/auth/email/verify", "/auth/google"] {
         let req = post_request(
             &app,
             &id,
             path,
-            &format!("csrf={csrf}&email=test@example.test&credential=invalid"),
+            &format!("csrf={csrf}&email=test@example.test&credential=invalid&code=000000"),
         );
         assert_eq!(
             router(app.clone()).oneshot(req).await.unwrap().status(),
