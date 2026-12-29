@@ -8,6 +8,16 @@
     "ReleaseKey": {
       "Type": "String"
     },
+    "GoogleClientId": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^([a-zA-Z0-9.-]+[.]apps[.]googleusercontent[.]com)?$"
+    },
+    "EmailFrom": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^([a-zA-Z0-9._-]{1,64}@promptlist[.]lat)?$"
+    },
     "SpotifyClientId": {
       "Type": "String",
       "NoEcho": true
@@ -33,7 +43,30 @@
       "Default": ""
     }
   },
+  "Conditions": {
+    "EmailEnabled": {"Fn::Not": [{"Fn::Equals": [{"Ref": "EmailFrom"}, ""]}]}
+  },
   "Resources": {
+    "SignInMail": {
+      "Type": "AWS::IAM::Policy",
+      "Condition": "EmailEnabled",
+      "Properties": {
+        "Roles": [{"Ref": "Role"}],
+        "PolicyName": "PromptlistSignInMail",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Action": "ses:SendEmail",
+            "Resource": [
+              {"Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/promptlist.lat"},
+              {"Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${EmailFrom}"}
+            ],
+            "Condition": {"StringEquals": {"ses:FromAddress": {"Ref": "EmailFrom"}}}
+          }]
+        }
+      }
+    },
     "State": {
       "Type": "AWS::DynamoDB::Table",
       "DeletionPolicy": "Retain",
@@ -343,6 +376,8 @@
             "PROMPTLIST_BUCKET": {
               "Ref": "Data"
             },
+            "PROMPTLIST_GOOGLE_CLIENT_ID": {"Ref": "GoogleClientId"},
+            "PROMPTLIST_EMAIL_FROM": {"Ref": "EmailFrom"},
             "SPOTIFY_CLIENT_ID": {
               "Ref": "SpotifyClientId"
             },

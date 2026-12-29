@@ -1,5 +1,7 @@
 //! Lambda HTTP adapter and durable, single-account worker execution.
 use super::*;
+#[path = "linked.rs"]
+mod linked;
 #[path = "observatory.rs"]
 mod observatory;
 use crate::cloud::{Aws, Lease, decode, hash, item};
@@ -11,6 +13,10 @@ use tower::ServiceExt;
 
 #[derive(Serialize, Deserialize)]
 struct SavedSession {
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    login: signin::Login,
     #[serde(default)]
     visit: privacy::Visit,
     #[serde(default = "provider::random_secret")]
@@ -37,6 +43,12 @@ pub(super) fn is_owner(account: &str) -> bool {
     observatory::pinned(account, option_env!("PROMPTLIST_OWNER_SHA256"))
 }
 
+pub(super) fn login_methods(account: &str) -> Result<Vec<String>> {
+    let aws = Aws::env()?;
+    Ok(linked::links(&aws, &account_pk(account))?
+        .into_keys()
+        .collect())
+}
 fn account_pk(account: &str) -> String {
     format!("account#{}", hash(account))
 }
@@ -81,7 +93,7 @@ fn load_session(aws: &Aws, sid: &str) -> Result<Option<SavedSession>> {
     if expired(&raw) {
         return Ok(None);
     };
-    let session: SavedSession = serde_json::from_value(decode(&raw)?)?;
+    let mut session: SavedSession = serde_json::from_value(decode(&raw)?)?;
     if now() - session.created
         >= if session.profile.is_some() {
             crate::config::SESSION_SECONDS
@@ -102,6 +114,17 @@ fn load_session(aws: &Aws, sid: &str) -> Result<Option<SavedSession>> {
         {
             return Ok(None);
         };
+        if let Some(id) = &session.login.grant {
+            let Some(grant) = linked::grant(
+                aws,
+                profile.account(),
+                session.generation.as_deref().unwrap(),
+            )?
+            .filter(|g| &g.id == id) else {
+                return Ok(None);
+            };
+            session.tokens = Some(grant.tokens);
+        }
     }
     Ok(Some(session))
 }
@@ -133,6 +156,7 @@ async fn restore_session(app: &App, sid: &str, saved: SavedSession) {
     rt.sessions.insert(
         sid.into(),
         Session {
+            login: saved.login,
             device_id: saved.device_id,
             auto_sync_pending: saved.auto_sync_pending,
             csrf: saved.csrf,
@@ -155,6 +179,8 @@ async fn save_session(app: &App, aws: &Aws, sid: &str, generation: Option<String
         };
         (
             SavedSession {
+                revision: provider::random_secret(),
+                login: s.login.clone(),
                 visit: rt
                     .visit
                     .as_ref()
@@ -179,7 +205,18 @@ async fn save_session(app: &App, aws: &Aws, sid: &str, generation: Option<String
         )
     };
     if let Some(account) = account {
-        saved.tokens = Some(account.api.saved_tokens().await);
+        let tokens = account.api.saved_tokens().await;
+        if let Some(id) = &saved.login.grant {
+            linked::refresh(
+                aws,
+                account.profile.account(),
+                saved.generation.as_deref().unwrap_or(""),
+                id,
+                tokens,
+            )?;
+        } else {
+            saved.tokens = Some(tokens);
+        }
         aws.put(
             &account_pk(account.profile.account()),
             &session_pk(sid),
@@ -515,6 +552,20 @@ pub async fn handle(event: Value) -> Result<Value> {
     } else {
         None
     };
+    // The optimistic read predates lease acquisition. Do not overwrite a
+    // consumed code, logout, changed grant or rotated session with stale state.
+    if let (Some(lock), Some(id), Some(before)) = (&lease, &sid, &saved)
+        && load_session(&aws, id)?.is_none_or(|latest| {
+            latest.revision != before.revision || latest.tokens != before.tokens
+        })
+    {
+        lock.release()?;
+        return Ok(plain(
+            409,
+            "Session changed. Reload the page and try again.",
+        ));
+    }
+    let had_session = saved.is_some();
     let mut store = Store::memory()?;
     if let Some(account) = &account
         && !fresh_token
@@ -577,14 +628,20 @@ pub async fn handle(event: Value) -> Result<Value> {
             .cloned()
             .collect();
         for id in sessions {
+            if had_session && let Some(old) = sid.as_deref().filter(|old| *old != id) {
+                aws.delete(&session_pk(old), "session")?;
+            }
+            let mut account_lease = linked::resolve(&app, &aws, &id)?;
             let after = app.runtime.lock().unwrap().sessions[&id].account.clone();
-            let mut account_lease = None;
             if account.is_none()
                 && let Some(after) = &after
             {
                 let account = after.profile.account();
                 let pk = account_pk(account);
-                let acquired = Arc::new(aws.lock(&pk, 45)?);
+                let acquired = match account_lease.take() {
+                    Some(held) => held,
+                    None => Arc::new(aws.lock(&pk, 45)?),
+                };
                 generation = Some(match aws.get(&pk, "control")? {
                     Some(raw) => decode(&raw)?["generation"]
                         .as_str()
@@ -592,6 +649,13 @@ pub async fn handle(event: Value) -> Result<Value> {
                         .into(),
                     None => provider::random_secret(),
                 });
+                if !linked::bind(&app, &id, after, generation.as_deref().unwrap(), &acquired)
+                    .await?
+                {
+                    save_session(&app, &aws, &id, None).await?;
+                    acquired.release()?;
+                    continue;
+                }
                 aws.put(&pk, "control", &json!({"generation":generation}), None)?;
                 app.runtime.lock().unwrap().store.attach_cloud(
                     aws.clone(),
@@ -601,6 +665,12 @@ pub async fn handle(event: Value) -> Result<Value> {
                 history::ensure_user(&app.runtime.lock().unwrap().store.db, account)?;
                 record_login(&mut app.runtime.lock().unwrap(), &id, account, &headers);
                 account_lease = Some(acquired);
+            }
+            if matches!(path, "/auth/unlink" | "/delete-data" | "/disconnect")
+                && reply.status().is_redirection()
+                && let (Some(lock), Some(account)) = (&lease, &account)
+            {
+                linked::remove(lock, account)?;
             }
             if matches!(path, "/delete-data" | "/disconnect")
                 && reply.status().is_redirection()

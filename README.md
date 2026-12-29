@@ -92,6 +92,23 @@ Satoshi fonts. See [theme assets](assets/THEME_ASSETS.md) for setup and licensin
 These binaries are not redistributed in this repository; absent assets fall
 back to a solid graphite background and system typography.
 
+## Sign in
+
+**Connect Spotify** still works for existing accounts. If Google or email
+sign-in is enabled, choose that method, verify it and select **Link Spotify**.
+Authorize the Spotify account whose library you want to open. Repeat for the
+second method if desired. Promptlist never links accounts by matching emails.
+
+Returning users can open the linked library with Google or an emailed code.
+Use the newest six-digit code in the browser where you requested it within
+ten minutes. After five unsuccessful attempts, request a new code. If Spotify
+authorization has expired, reconnect the same Spotify account.
+
+**Settings & privacy** lists linked methods. Removing them ends other sessions
+using those links and preserves the Spotify library. Signing out alone keeps
+the links. [Configuration and verification](deploy/SIGN_IN.md) cover local and
+hosted setup.
+
 ## Privacy And Safety
 
 - Local mode binds only to loopback. Hosted mode uses AWS Lambda with an optional

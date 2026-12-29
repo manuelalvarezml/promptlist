@@ -5,6 +5,9 @@ identities belong in private operational checkpoints, never public fixtures.
 Spotify hosted OAuth and genuine Premium playback require separate acceptance;
 an HTTP health response is not proof of either.
 
+See [Google and email sign-in](SIGN_IN.md) before enabling either provider.
+The code-only rollout does not apply the new sender policy or API environment.
+
 ## Architecture
 
 - Rust HTTP Lambda, 256 MB, 30-second timeout, reserved concurrency 6, AWS HTTPS

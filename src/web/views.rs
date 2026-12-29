@@ -151,6 +151,9 @@ pub(super) fn track_details(
 }
 
 pub(super) struct Capabilities {
+    pub(super) methods: Vec<String>,
+    pub(super) google: Option<String>,
+    pub(super) email: bool,
     pub(super) analytics: bool,
     pub(super) local: bool,
     pub(super) diagnostics: bool,
@@ -216,13 +219,17 @@ pub(super) fn render(
         .as_ref()
         .and_then(|a| a.profile.display_name.as_deref())
         .unwrap_or("Spotify account");
-    let title = match view.tab.as_str() {
-        "sources" => "Sources",
-        "coverage" => "Coverage",
-        "library" => "Library",
-        "settings" => "Settings",
-        "history" => "History",
-        _ => "Build a playlist",
+    let title = if !connected {
+        "Sign in"
+    } else {
+        match view.tab.as_str() {
+            "sources" => "Sources",
+            "coverage" => "Coverage",
+            "library" => "Library",
+            "settings" => "Settings",
+            "history" => "History",
+            _ => "Build a playlist",
+        }
     };
     let q = view.q.trim().to_lowercase();
     let tracks: Vec<_> = snapshot
@@ -260,7 +267,7 @@ pub(super) fn render(
             header {
                 div.brand-cluster {a.brand.wordmark href="/" {"promptlist"}
                     div.header-status id="header-status" {
-                        @if let Some(notice)=&s.notice {span.connection-notice title=(notice) role="status" {(notice)}}
+                        @if let Some(notice)=&s.notice && (connected || (!capabilities.email && capabilities.google.is_none())) {span.connection-notice title=(notice) role="status" {(notice)}}
                         (ui::job_status(&s.job.text,running,s.job.publishing,s.job.completed,s.job.total,&s.csrf))
                         span id="playback-status" role="status" aria-live="polite" {}
                     }
@@ -282,10 +289,7 @@ pub(super) fn render(
             }}
             main data-view=(view.tab) {
                 @if !connected {
-                    section.connect-stage aria-label="Connect Spotify" {
-                        (action_form(&s.csrf,"/auth/connect","Connect Spotify","primary connect-button",false))
-                        a class="privacy-link" href="/privacy" {"Privacy & cookies"}
-                    }
+                    (signin::screen(s,capabilities.google.as_deref(),capabilities.email))
                 } @else {
                 (ui::navigation(title,diagnostics))
                 @if s.auto_sync_pending && !running {
@@ -317,6 +321,22 @@ pub(super) fn render(
                     (history_view(&capabilities.history,view.page,&s.csrf,running))
                 } @else if view.tab=="settings" {
                     section.settings-section {
+                        @if capabilities.email || capabilities.google.is_some() || !capabilities.methods.is_empty() {
+                            h2 {"Sign-in methods"}
+                            p {"Spotify" @for method in &capabilities.methods {
+                                " · " (if method=="google" {"Google"} else {"Email codes"})
+                            }}
+                            p.muted {"To add another sign-in method, sign out, choose it on the sign-in screen and link this Spotify account. You can link one identity per method."}
+                            @if !capabilities.methods.is_empty() {
+                                details {summary {"Remove linked sign-ins"}
+                                    form method="post" action="/auth/unlink" {
+                                        (hidden(&s.csrf))
+                                        label.consent {input type="checkbox" name="consent" value="yes" required;span {"Remove Google and email access and sign out other devices using these links. Keep my Spotify library."}}
+                                        button.danger disabled[running] {"Remove sign-ins"}
+                                    }
+                                }
+                            }
+                        }
                         h2 {"Music matching"}
                         p.muted {"Local artist genres: " a href="https://musicbrainz.org/" target="_blank" rel="noreferrer" {"MusicBrainz"} " via " a href="https://github.com/aydearcas/Soundlore" target="_blank" rel="noreferrer" {"Soundlore"} " (filtered and grouped, " a href="https://creativecommons.org/licenses/by-nc-sa/3.0/" target="_blank" rel="noreferrer" {"CC BY-NC-SA 3.0"} "). Last.fm can supplement missing artists or track-only requests with artist/title lookups. ReccoBeats receives candidate track IDs for numeric checks. No account identity or playlist grouping is sent."}
                         p.muted {"Last.fm tags use a seven-day freshness policy when response headers do not specify one; restrictive headers take precedence. ReccoBeats no-store values stay within the build. Libraries and permitted evidence stay in private storage until deletion. Your saved library opens immediately on returning devices; Resync library checks for changes. Only first-time libraries sync automatically."}
