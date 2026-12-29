@@ -252,3 +252,33 @@
   if (isRunning()) { observedRunning = true; schedule(); }
   else autoSync();
 })();
+
+// Only the signed-out chooser loads Google Identity Services. The credential
+// goes directly to our server in a same-origin, CSRF-protected form.
+(() => {
+  const form = document.querySelector('#google-form');
+  if (!form) return;
+  const button = form.querySelector('#google-button');
+  const unavailable = () => { button.textContent = 'Google sign-in is unavailable. Try another option.'; };
+  const script = document.createElement('script');
+  script.src = 'https://accounts.google.com/gsi/client';
+  script.onerror = unavailable;
+  script.onload = () => {
+    try {
+      google.accounts.id.initialize({
+        client_id: form.dataset.client, nonce: form.dataset.nonce,
+        auto_select: false, ux_mode: 'popup',
+        callback: ({credential}) => {
+          if (!credential) return unavailable();
+          form.elements.credential.value = credential;
+          form.requestSubmit();
+        }
+      });
+      google.accounts.id.renderButton(button, {
+        type: 'standard', theme: 'outline', size: 'large',
+        text: 'continue_with', width: Math.min(400, button.clientWidth)
+      });
+    } catch { unavailable(); }
+  };
+  document.head.append(script);
+})();

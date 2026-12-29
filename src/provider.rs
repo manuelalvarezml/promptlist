@@ -93,7 +93,7 @@ pub struct TokenReply {
     scope: Option<String>,
 }
 
-#[derive(Clone, serde::Serialize, Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct Tokens {
     access: String,
     refresh: String,
@@ -512,7 +512,10 @@ pub fn classify_status(
     Ok(())
 }
 
-async fn read_json(mut response: reqwest::Response, provider: &'static str) -> Result<Value> {
+pub(crate) async fn read_json(
+    mut response: reqwest::Response,
+    provider: &'static str,
+) -> Result<Value> {
     let status = response.status().as_u16();
     let retry = response
         .headers()

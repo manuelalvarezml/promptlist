@@ -80,6 +80,7 @@ impl Store {
 
     fn init(&mut self) -> Result<()> {
         self.db.execute_batch("PRAGMA secure_delete=ON; PRAGMA journal_mode=DELETE;
+            CREATE TABLE IF NOT EXISTS login_links(identity TEXT PRIMARY KEY, account TEXT NOT NULL, method TEXT NOT NULL, UNIQUE(account,method));
             CREATE TABLE IF NOT EXISTS records(account TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(account,kind));
             CREATE TABLE IF NOT EXISTS tag_cache(account TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(account,identity));")?;
         Ok(())
@@ -161,6 +162,7 @@ impl Store {
     }
     pub fn disconnect(&mut self, account: &str) -> Result<()> {
         let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM login_links WHERE account=?", [account])?;
         tx.execute("DELETE FROM records WHERE account=?", [account])?;
         tx.execute("DELETE FROM tag_cache WHERE account=?", [account])?;
         tx.execute("DELETE FROM prompt_runs WHERE account=?", [account])?;

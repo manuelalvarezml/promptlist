@@ -123,6 +123,31 @@ impl Aws {
         .map_err(|_| message("Cloud transport failed."))?
     }
 
+    pub(crate) fn send_sign_in_code(&self, from: &str, to: &str, code: &str) -> Result<()> {
+        let mail = json!({
+            "FromEmailAddress": from,
+            "Destination": {"ToAddresses": [to]},
+            "Content": {"Simple": {
+                "Subject": {"Data": "Your Promptlist sign-in code"},
+                "Body": {"Text": {"Data": format!("Your Promptlist code is {code}. It expires in 10 minutes. Never share this code. If you did not request it, ignore this email.")}}
+            }}
+        });
+        let (status, _) = self.request(
+            "ses",
+            "POST",
+            format!(
+                "https://email.{}.amazonaws.com/v2/email/outbound-emails",
+                self.region
+            ),
+            vec![("content-type".into(), "application/json".into())],
+            serde_json::to_vec(&mail)?,
+        )?;
+        if status != 200 {
+            return Err(message("Could not deliver a sign-in code."));
+        }
+        Ok(())
+    }
+
     pub fn ddb(&self, operation: &str, body: Value) -> Result<Value> {
         self.ddb_attempt(operation, &body, 0)
     }

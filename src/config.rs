@@ -10,6 +10,9 @@ pub const SESSION_SECONDS: i64 = 90 * 86400;
 
 pub struct Config {
     pub client_id: String,
+    pub google_client_id: Option<String>,
+    pub email_sender: Option<String>,
+    pub local_mailbox: bool,
     pub redirect: Url,
     pub lastfm_key: Option<String>,
     pub openai_key: Option<String>,
@@ -34,6 +37,9 @@ impl Config {
             }
         }
         for key in [
+            "PROMPTLIST_GOOGLE_CLIENT_ID",
+            "PROMPTLIST_EMAIL_FROM",
+            "PROMPTLIST_LOCAL_MAILBOX",
             "SPOTIFY_CLIENT_ID",
             "SPOTIFY_REDIRECT_URI",
             "LASTFM_API_KEY",
@@ -97,6 +103,36 @@ impl Config {
                 "Callback must be http://127.0.0.1:PORT/callback locally or https://HOST/callback in hosted mode.",
             ));
         }
+        let optional = |name: &str| values.get(name).filter(|v| !v.is_empty()).cloned();
+        let google_client_id = optional("PROMPTLIST_GOOGLE_CLIENT_ID");
+        if google_client_id.as_ref().is_some_and(|id| {
+            !id.ends_with(".apps.googleusercontent.com")
+                || id.len() > 256
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+        }) {
+            return Err(message("Expected a Google web client ID."));
+        }
+        let email_sender = optional("PROMPTLIST_EMAIL_FROM");
+        let local_mailbox = optional("PROMPTLIST_LOCAL_MAILBOX").as_deref() == Some("1");
+        if local_mailbox && (hosted || email_sender.is_some()) {
+            return Err(message(
+                "The test mailbox is for local use without SES only.",
+            ));
+        }
+        if email_sender.as_ref().is_some_and(|s| {
+            !s.ends_with("@promptlist.lat")
+                || s.len() > 80
+                || !s.split('@').next().is_some_and(|v| {
+                    !v.is_empty()
+                        && v.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                })
+                || s.matches('@').count() != 1
+        }) {
+            return Err(message("Use a verified Promptlist sender address."));
+        }
         let lastfm_key = values
             .get("LASTFM_API_KEY")
             .filter(|s| !s.is_empty())
@@ -158,6 +194,9 @@ impl Config {
         }
         Ok(Self {
             client_id,
+            google_client_id,
+            email_sender,
+            local_mailbox,
             redirect,
             lastfm_key,
             openai_key,

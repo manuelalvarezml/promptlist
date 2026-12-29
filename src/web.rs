@@ -20,6 +20,7 @@ use axum::{
 use maud::{DOCTYPE, Markup, html};
 mod playback;
 mod privacy;
+mod signin;
 use privacy::record_login;
 pub mod serverless;
 mod views;
@@ -45,10 +46,12 @@ struct Runtime {
     // runtimes leave this unset so concurrent browsers never share a visit.
     visit: Option<std::cell::RefCell<privacy::Visit>>,
     store: Store,
+    local_login: signin::Local,
     sessions: HashMap<String, Session>,
     last_views: HashMap<String, String>,
 }
 struct Session {
+    login: signin::Login,
     device_id: String,
     auto_sync_pending: bool,
     csrf: String,
@@ -98,6 +101,7 @@ fn expire_sessions(rt: &mut Runtime) {
         }
         keep
     });
+    rt.local_login.cleanup();
     rt.last_views.retain(|id, _| rt.sessions.contains_key(id));
 }
 
@@ -124,6 +128,7 @@ impl App {
             config: Arc::new(config),
             runtime: Arc::new(Mutex::new(Runtime {
                 store,
+                local_login: Default::default(),
                 visit: None,
                 sessions: HashMap::new(),
                 last_views: HashMap::new(),
@@ -162,6 +167,10 @@ pub fn router(app: App) -> Router {
         .route("/refine", post(refine))
         .route("/icons/{name}", get(icon_asset))
         .route("/health", get(|| async { "ok" }))
+        .route("/auth/google", post(signin::google))
+        .route("/auth/email/send", post(signin::send))
+        .route("/auth/email/verify", post(signin::verify))
+        .route("/auth/unlink", post(signin::unlink))
         .route("/auth/connect", post(connect))
         .route("/callback", get(callback))
         .route("/sync", post(start_sync))
@@ -244,6 +253,10 @@ async fn security(State(app): State<App>, request: Request, next: Next) -> Respo
             serde_json::json!({"http_status":response.status().as_u16(),"request_ms":started.elapsed().as_millis() as u64}),
         );
     }
+    let has_google = response
+        .extensions()
+        .get::<signin::GoogleButton>()
+        .is_some();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     // Native form POSTs need a non-null Origin; never forward callback codes.
@@ -265,7 +278,19 @@ async fn security(State(app): State<App>, request: Request, next: Next) -> Respo
             "max-age=31536000".parse().unwrap(),
         );
     }
-    headers.insert("content-security-policy","default-src 'none'; script-src 'self' https://sdk.scdn.co; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' https://i.scdn.co https://*.scdn.co; frame-src https://sdk.scdn.co; form-action 'self' https://accounts.spotify.com; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    if has_google {
+        headers.insert(
+            "referrer-policy",
+            "strict-origin-when-cross-origin".parse().unwrap(),
+        );
+        headers.insert(
+            "cross-origin-opener-policy",
+            "same-origin-allow-popups".parse().unwrap(),
+        );
+        headers.insert("content-security-policy","default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; connect-src 'self' https://accounts.google.com/gsi/; style-src 'self' https://accounts.google.com/gsi/style; font-src 'self'; img-src 'self'; frame-src https://accounts.google.com/gsi/; form-action 'self' https://accounts.spotify.com; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    } else {
+        headers.insert("content-security-policy","default-src 'none'; script-src 'self' https://sdk.scdn.co; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' https://i.scdn.co https://*.scdn.co; frame-src https://sdk.scdn.co; form-action 'self' https://accounts.spotify.com; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    }
     response
 }
 
@@ -440,6 +465,7 @@ async fn home(
             rt.sessions.insert(
                 id.clone(),
                 Session {
+                    login: Default::default(),
                     device_id: provider::random_secret(),
                     auto_sync_pending: false,
                     csrf: provider::random_secret(),
@@ -575,6 +601,22 @@ async fn home(
             rt.sessions.get_mut(&id).unwrap().build = Some(saved);
         }
     }
+    let s = rt.sessions.get_mut(&id).unwrap();
+    if s.login.expire() {
+        s.pending = None;
+        s.csrf = provider::random_secret();
+        s.notice = Some("Verification expired. Sign in again to link Spotify.".into());
+    }
+    let google =
+        account.is_none() && s.login.show_options() && app.config.google_client_id.is_some();
+    let methods = if let Some(a) = account.as_ref().filter(|_| view.tab == "settings") {
+        match signin::methods(&rt, a.profile.account()) {
+            Ok(v) => v,
+            Err(_) => return error_response(message("Cannot load sign-in methods. Try again.")),
+        }
+    } else {
+        vec![]
+    };
     let body = render(
         &rt.sessions[&id],
         &data.0,
@@ -583,6 +625,9 @@ async fn home(
         &view,
         preview.as_ref(),
         Capabilities {
+            methods,
+            google: app.config.google_client_id.clone(),
+            email: app.config.local_mailbox || app.config.email_sender.is_some(),
             analytics: account
                 .as_ref()
                 .is_some_and(|a| privacy::analytics_enabled(&rt, a.profile.account())),
@@ -594,6 +639,9 @@ async fn home(
         },
     );
     let mut response = Html(body.into_string()).into_response();
+    if google {
+        response.extensions_mut().insert(signin::GoogleButton);
+    }
     if new_cookie || account.is_some() {
         response.headers_mut().insert(
             header::SET_COOKIE,
@@ -686,7 +734,18 @@ async fn connect(
             "Disconnect the current account before reconnecting.",
         ));
     }
-    let (url, pending) = provider::authorization(&app.config.client_id, &app.config.redirect);
+    let (mut url, pending) = provider::authorization(&app.config.client_id, &app.config.redirect);
+    if s.login.proof.is_some() {
+        if action.consent.as_deref() != Some("link")
+            || s.login.proof.as_ref().is_some_and(|p| p.expires <= now())
+        {
+            return error_response(message(
+                "Confirm linking your Spotify account or sign in again.",
+            ));
+        }
+        url.query_pairs_mut().append_pair("show_dialog", "true");
+    }
+    s.login.cancel_code();
     s.csrf = provider::random_secret();
     s.pending = Some(pending);
     Redirect::to(url.as_str()).into_response()
@@ -759,18 +818,26 @@ async fn callback(
     match result {
         Ok(account) => {
             let mut rt = app.runtime.lock().unwrap();
-            if let Some(s) = rt.sessions.get_mut(&id)
-                && s.csrf == auth_epoch
-            {
+            if rt.sessions.get(&id).is_some_and(|s| s.csrf == auth_epoch) {
+                if rt.visit.is_none()
+                    && let Err(e) = signin::local_link(&mut rt, &id, &account)
+                {
+                    rt.sessions.get_mut(&id).unwrap().notice = Some(e.to_string());
+                    return Redirect::to("/").into_response();
+                }
+                let owner = account.profile.account().to_owned();
+                let mut s = rt.sessions.remove(&id).unwrap();
+                rt.last_views.remove(&id);
+                let sid = provider::random_secret();
                 s.account = Some(account);
                 s.auto_sync_pending = true;
                 s.csrf = provider::random_secret();
                 s.notice = Some("Spotify connected.".into());
-                let account = s.account.as_ref().unwrap().profile.account().to_owned();
-                // Lambda records the login once, after attaching the account partition.
-                if rt.visit.is_none() && history::ensure_user(&rt.store.db, &account).is_ok() {
-                    record_login(&mut rt, &id, &account, &headers);
+                rt.sessions.insert(sid.clone(), s);
+                if rt.visit.is_none() && history::ensure_user(&rt.store.db, &owner).is_ok() {
+                    record_login(&mut rt, &sid, &owner, &headers);
                 }
+                return signin::redirect(&app, &sid);
             }
         }
         Err(e) => notice(&app, &id, e.to_string()),
@@ -1219,6 +1286,7 @@ fn end_connection(app: App, headers: HeaderMap, action: Action, delete: bool) ->
         .account
         .as_ref()
         .map(|a| a.profile.account().to_owned());
+    let account_was_anonymous = account.is_none();
     if let Some(account) = account {
         if rt.sessions.values().any(|s| {
             s.job.running
@@ -1234,8 +1302,10 @@ fn end_connection(app: App, headers: HeaderMap, action: Action, delete: bool) ->
         if delete && let Err(e) = rt.store.disconnect(&account) {
             return error_response(e);
         }
-        if !delete {
-            for session in rt.sessions.values().filter(|s| {
+        if delete {
+            rt.local_login.revoke(&account);
+        } else {
+            for session in rt.sessions.get(&id).into_iter().filter(|s| {
                 s.job.running
                     && s.account
                         .as_ref()
@@ -1244,15 +1314,17 @@ fn end_connection(app: App, headers: HeaderMap, action: Action, delete: bool) ->
                 end_history_job(&rt, session, "cancelled", None);
             }
         }
-        for session in rt.sessions.values_mut() {
-            if session
-                .account
-                .as_ref()
-                .is_some_and(|a| a.profile.account() == account)
+        for (key, session) in &mut rt.sessions {
+            if (delete || *key == id)
+                && session
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.profile.account() == account)
             {
                 if let Some(abort) = session.job.abort.take() {
                     abort.abort();
                 }
+                session.login = Default::default();
                 session.account = None;
                 session.build = None;
                 session.pending = None;
@@ -1271,7 +1343,11 @@ fn end_connection(app: App, headers: HeaderMap, action: Action, delete: bool) ->
     }
     let s = rt.sessions.get_mut(&id).unwrap();
     s.pending = None;
+    s.login = Default::default();
     s.csrf = provider::random_secret();
+    if account_was_anonymous {
+        s.notice = None;
+    }
     Redirect::to("/").into_response()
 }
 
@@ -2439,7 +2515,7 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    async fn seeded_app() -> (
+    pub(super) async fn seeded_app() -> (
         App,
         tempfile::TempDir,
         tokio::task::JoinHandle<()>,
@@ -2532,6 +2608,7 @@ mod tests {
         rt.sessions.insert(
             "fixture".into(),
             Session {
+                login: Default::default(),
                 device_id: "fixture-device".into(),
                 csrf: "fixture-token".into(),
                 auto_sync_pending: false,
@@ -3958,6 +4035,25 @@ mod tests {
             .redirect
             .set_port(Some(8788))
             .unwrap();
+        if std::env::var_os("PROMPTLIST_TEST_LOGIN").is_some() {
+            let config = Arc::get_mut(&mut app.config).unwrap();
+            config.local_mailbox = true;
+            config.google_client_id = Some("fixture.apps.googleusercontent.com".into());
+            println!("Test mailbox directory {}", config.data_dir.display());
+            let mut rt = app.runtime.lock().unwrap();
+            let account = rt.sessions["fixture"].account.clone().unwrap();
+            rt.store
+                .db
+                .execute(
+                    "INSERT INTO login_links VALUES (?, 'fixture','email')",
+                    [format!(
+                        "signin#email#{}",
+                        crate::cloud::hash("returning@example.test")
+                    )],
+                )
+                .unwrap();
+            signin::local_link(&mut rt, "fixture", &account).unwrap();
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:8788")
             .await
             .unwrap();
@@ -4037,7 +4133,7 @@ mod tests {
             "PASS: model transport/access and one synthetic intent interpretation. No library input or web-search tools."
         );
     }
-    fn test_app() -> (App, tempfile::TempDir) {
+    pub(super) fn test_app() -> (App, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::from_values(
             HashMap::from([
@@ -4227,6 +4323,7 @@ mod tests {
         rt.sessions.insert(
             "session".into(),
             Session {
+                login: Default::default(),
                 device_id: "test-device".into(),
                 csrf: "right".into(),
                 auto_sync_pending: false,
@@ -4260,6 +4357,7 @@ mod tests {
         app.runtime.lock().unwrap().sessions.insert(
             "session".into(),
             Session {
+                login: Default::default(),
                 device_id: "test-device".into(),
                 csrf: "form-token".into(),
                 auto_sync_pending: false,

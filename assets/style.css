@@ -596,3 +596,34 @@ body:has(.privacy-notice) { height:auto; overflow:auto; }
   .track-row, tr { break-inside: avoid; }
   .scroll-region, .table-wrap { max-height: none; overflow: visible; }
 }
+
+/* The same painting and typography as the workspace, with a legible surface
+   that stays scrollable above a small phone's keyboard. */
+.connection-screen main:has(.signin-panel) { grid-template-columns: minmax(0,1fr); align-items:safe center; }
+.connect-stage:has(.signin-panel) { min-height:0; padding:16px 0 24px; gap:16px; }
+.signin-panel {
+  display:grid; gap:14px; width:min(100%,388px); min-width:0;
+  grid-template-columns:minmax(0,1fr); padding:clamp(18px,5vw,32px);
+  border:1px solid var(--line); border-radius:8px;
+  background:rgb(24 26 25 / 82%); backdrop-filter:blur(16px);
+}
+.signin-panel h1 { font-size:30px; line-height:1.15; margin:0 0 6px; }
+.signin-panel p, .signin-panel label, #google-button { margin:0; font-size:16px; line-height:1.4; }
+#google-button { min-height:40px; }
+.signin-panel button { width:100%; border-radius:4px; }
+.signin-panel form { display:grid; gap:6px; }
+.signin-panel input:is(#address,#code) { padding:10px 12px; border:1px solid var(--line-dark); border-radius:4px; margin:0 0 8px; }
+.signin-panel #code { font:24px var(--mono); letter-spacing:.28em; }
+.signin-panel .signin-note { font-size:14px; opacity:.84; }
+.signin-notice { border-left:3px solid var(--lichen); padding-left:12px; }
+.signin-divider { display:flex; gap:12px; align-items:center; font-size:14px; }
+.signin-divider::before,.signin-divider::after { content:''; height:1px; background:var(--line-dark); flex:1; }
+.signin-links { display:flex; justify-content:space-between; flex-wrap:wrap; }
+.signin-panel .quiet { padding:6px 0; font-size:15px; border-color:transparent; text-decoration:underline; text-underline-offset:4px; }
+@media (max-height: 680px) {
+  .connection-screen:has(.signin-panel) { --header-height:60px; }
+  .connection-screen main:has(.signin-panel) { padding-block:0; }
+  .connect-stage:has(.signin-panel) { padding:4px 0 10px; gap:8px; }
+  .signin-panel { gap:10px; padding:16px 18px; }
+  .signin-panel h1 { font-size:26px; margin:0; }
+}
