@@ -1,8 +1,11 @@
 # Google and email sign-in
 
-Both providers are optional and independent. Empty settings preserve the
-Spotify-only screen. Each new identity must complete its own Spotify OAuth
-authorization. Hosted access still requires the existing Spotify allowlist.
+Spotify is the only active sign-in method by default. Keep both optional
+settings empty for this mode. The sign-in page and privacy notice reflect
+the enabled providers. With both disabled, the app loads no Google button
+and the stack grants no permission to send codes.
+
+Each new identity must complete its own Spotify OAuth authorization. Hosted access still requires the existing Spotify allowlist.
 There is no import or backfill of email addresses from existing accounts.
 
 ## Provider setup
@@ -25,7 +28,10 @@ There is no import or backfill of email addresses from existing accounts.
    The hosted release reads these two values from this file, independent of
    the local Spotify redirect. Do not reuse another project's client or sender.
    Leave a value empty to disable that method. Removing configuration hides
-   the method and blocks new sign-ins but does not revoke existing links.
+   the method and blocks new sign-ins. Unfinished code and linking attempts
+   are discarded when a hosted session resumes. Disabling configuration
+   preserves existing links. To revoke a link and its shared Spotify grant,
+   use **Settings → Remove linked sign-ins** on that account.
 4. For an authorized hosted rollout follow [the release procedure](AUTOMATION.md).
    This change requires the manual infrastructure path with a freshly built,
    owner-pinned Linux bootstrap from the tested main revision. The guarded

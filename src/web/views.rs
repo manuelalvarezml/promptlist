@@ -259,9 +259,9 @@ pub(super) fn render(
         .count();
     html! {(DOCTYPE) html lang="en" {head {
             meta charset="utf-8";meta name="viewport" content="width=device-width, initial-scale=1";
-            title {"Promptlist / " (title)} link rel="stylesheet" href="/style.css";
+            title {"Promptlist / " (title)} link rel="stylesheet" href=(STYLE_URL.as_str());
             meta name="csrf-token" content=(s.csrf);
-            script src="/app.js" defer {}
+            script src=(APP_URL.as_str()) defer {}
             script src="/player.js" defer {}
         } body class=[(!connected).then_some("connection-screen")] {
             header {

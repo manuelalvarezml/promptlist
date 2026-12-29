@@ -559,6 +559,21 @@ impl Login {
     pub fn cancel_code(&mut self) {
         self.challenge = None;
     }
+    // A provider can be switched off while a browser is entering a code or
+    // authorizing a link on Spotify. Invalidate that pending link as well.
+    pub fn discard_disabled_proof(&mut self, config: &Config) -> bool {
+        let email = config.email_sender.is_some() || config.local_mailbox;
+        if !email {
+            self.challenge = None;
+        }
+        self.proof
+            .take_if(|proof| match proof.method.as_str() {
+                "email" => !email,
+                "google" => config.google_client_id.is_none(),
+                _ => true,
+            })
+            .is_some()
+    }
     pub fn expire(&mut self) -> bool {
         if self
             .challenge
